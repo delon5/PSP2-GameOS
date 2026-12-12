@@ -1,0 +1,22 @@
+GameosStubsTool:
+  attributes: 7
+  version:
+    major: 1
+    minor: 0
+  main:
+    start: module_start
+    stop: module_stop
+  libraries:
+    GameosStubsForKernel:
+      syscall: false
+      version: 1
+      nid: 0x474D5354
+      functions:
+        - gameosStubsRegisterCrashHandler: 0x1A2B3C4D
+    GameosRuntime:
+      syscall: true
+      version: 1
+      nid: 0x474D5254
+      functions:
+        - gameosRuntimeGetVersion: 0x474D5201
+        - gameosRuntimeInspectMapping: 0x474D5202

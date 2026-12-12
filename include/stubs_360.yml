@@ -50,6 +50,7 @@ modules:
         kernel: true
         nid: 0xFD00C69A
         functions:
+          gameosSblAimgrIsTool: 0x274663A0
           gameosSblAimgrIsGenuineDolce: 0xC6E83F34
       SceSysrootForKernel:
         kernel: true

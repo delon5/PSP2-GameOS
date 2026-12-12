@@ -32,6 +32,7 @@ typedef enum {
 struct GameosFwInfo {
 	uint32_t raw_fw;
 	int      supported;
+	int      is_tool;
 	char     fw_tag[16];
 	char     data_subdir[16];
 	char     source[24];
@@ -59,6 +60,7 @@ const wchar_t *gameos_profile_menu_label(GameosProfile profile);
 const wchar_t *gameos_profile_full_label(GameosProfile profile);
 
 void gameos_detect_real_fw(GameosFwInfo *out);
+int  gameos_is_tool(void);
 void gameos_query_loader_status(GameosLoaderStatus *out);
 int  gameos_is_installed(void);
 int  gameos_is_profile_installed(GameosProfile profile);

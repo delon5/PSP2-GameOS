@@ -1,18 +1,22 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
- * appmgr_resume_cave.S - Thumb-2 post-resume restoration cave for 3.60/3.65-CEX
- * bootimage/appmgr.elf.
+ * appmgr_resume_cave.S - Thumb-2 cave for 3.60/3.65 bootimage/appmgr.elf.
  *
  * Copyright (C) 2026 shoui520
  *
- * Redirected from _sceAppMgrSystemResume (0x8100a87c: bl updateActiveAppState)
- * right after g_appmgrCore2Mutex has been unlocked. On entry, r9 holds
- * &g_appmgrMainMutex ([r9, #0] = mutex UID, [r9, #4] = owner TID).
+ * Vector table:
+ *   +0x00: cave_system_resume (called from _sceAppMgrSystemResume @ 0x8100a87c):
+ *          Replays SceShell's post-resume audio, BGM, power-save, and display
+ *          plane 0 restoration sequence before tail-calling updateActiveAppState().
+ *          On entry, r9 holds &g_appmgrMainMutex ([r9, #0] = uid, [r9, #4] = owner).
  *
- * Without SceShell, _sceAppMgrSystemResume leaves g_appmgrPowerSaveMode = 1,
- * audio ports disabled, BGM disabled, display plane 0 unowned, and normal
- * foreground games frozen. Replays SceShell's exact post-resume restoration
- * sequence before tail-calling updateActiveAppState().
+ *   +0x04: cave_notify_boot_complete (called from sceAppMgrLaunchAppForDebugger
+ *          @ 0x8100cd1c, replacing `strb.w r3, [sp, #0xd2]`):
+ *          Gates `request.notifyBootComplete` on `(opt->flags >> 31)` so
+ *          deci4p_loadp launches (which set `opt->flags |= 0x80000000` and wait
+ *          on `loadp.sema`) receive SceSysrootForDriver_421EFC96 notifications
+ *          while GameOS supervisor launches (`opt->flags == 0`) do not overflow
+ *          `loadp.sema`.
  */
 
     .syntax unified
@@ -23,6 +27,11 @@
     .global _cave_start
     .thumb_func
 _cave_start:
+    b.w     cave_system_resume          /* +0x00 */
+    b.w     cave_notify_boot_complete   /* +0x04 */
+
+    .thumb_func
+cave_system_resume:
     push    {r4, lr}
 
     /* 1. Lock g_appmgrMainMutex and re-enable audio ports */
@@ -61,3 +70,13 @@ _cave_start:
     /* 5. Tail-call updateActiveAppState() to resume the foreground process */
     pop     {r4, lr}
     b.w     appmgr_update_active_app_state
+
+    .thumb_func
+cave_notify_boot_complete:
+    ldr     r3, [sp, #0x3c]             /* const SceKernelProcessOpt *opt */
+    cbz     r3, .Lstore_notify
+    ldr     r3, [r3, #4]                /* opt->flags */
+    lsrs    r3, r3, #31                 /* 1 for deci4p_loadp, 0 for GameOS */
+.Lstore_notify:
+    strb.w  r3, [sp, #0xd2]             /* request.notifyBootComplete */
+    bx      lr

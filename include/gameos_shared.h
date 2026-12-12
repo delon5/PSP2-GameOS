@@ -108,13 +108,22 @@ typedef enum GameosProfile {
 #define GAMEOS_FW_360				0x03600011u
 #define GAMEOS_FW_365				0x03650011u
 
-#define GAMEOS_NSBL_DEFAULT_PATH	"ur0:gameos/nsbl.bin"
-#define GAMEOS_NSBL_NET_PATH		"ur0:gameos/nsbl_net.bin"
+#define GAMEOS_NSBL_DEFAULT_PATH		"ur0:gameos/nsbl.bin"
+#define GAMEOS_NSBL_NET_PATH			"ur0:gameos/nsbl_net.bin"
+#define GAMEOS_NSBL_TOOL_PATH			"ur0:gameos/nsbl_tool.bin"
 
-#define GAMEOS_BUNDLE_DEFAULT_PATH		"ur0:gameos/boot_bundle.bin"
-#define GAMEOS_BUNDLE_VENEZIA_PATH		"ur0:gameos/boot_bundle_venezia.bin"
-#define GAMEOS_BUNDLE_NET_PATH			"ur0:gameos/boot_bundle_net.bin"
-#define GAMEOS_BUNDLE_VENEZIA_NET_PATH	"ur0:gameos/boot_bundle_venezia_net.bin"
+#define GAMEOS_BUNDLE_DEFAULT_PATH			"ur0:gameos/boot_bundle.bin"
+#define GAMEOS_BUNDLE_VENEZIA_PATH			"ur0:gameos/boot_bundle_venezia.bin"
+#define GAMEOS_BUNDLE_NET_PATH				"ur0:gameos/boot_bundle_net.bin"
+#define GAMEOS_BUNDLE_VENEZIA_NET_PATH		"ur0:gameos/boot_bundle_venezia_net.bin"
+
+#define GAMEOS_BUNDLE_TOOL_DEFAULT_PATH		"ur0:gameos/boot_bundle_tool.bin"
+#define GAMEOS_BUNDLE_TOOL_VENEZIA_PATH		"ur0:gameos/boot_bundle_tool_venezia.bin"
+#define GAMEOS_BUNDLE_TOOL_NET_PATH			"ur0:gameos/boot_bundle_tool_net.bin"
+#define GAMEOS_BUNDLE_TOOL_VENEZIA_NET_PATH	"ur0:gameos/boot_bundle_tool_venezia_net.bin"
+
+/* boot.cfg sentinel for persistent TOOL Target Manager / host0: wait mode */
+#define GAMEOS_BOOT_CFG_HOST0_WAIT		"host0:"
 
 typedef struct GameosBootRequest {
 	uint32_t size;
@@ -138,6 +147,7 @@ typedef enum {
 	GAMEOS_ERR_CFG_WRITE       = -0x1A,
 	GAMEOS_ERR_FW_MISMATCH     = -0x1B,
 	GAMEOS_ERR_UNSUPPORTED_FW  = -0x1C,
+	GAMEOS_ERR_UNSUPPORTED_TOOL = -0x1D,
 } GameosLoaderErr;
 
 /* syscalls exported by gameos_loader.skprx (stock OS) */
@@ -146,6 +156,7 @@ int gameosLoaderGetStatus(uint32_t *out_version);
 int gameosLoaderCheckProfile(uint32_t profile);
 int gameosLoaderWriteBootCfg(const char *self_path);
 int gameosLoaderGetRealFwVersion(uint32_t *out_fw);
+int gameosLoaderGetUnitType(uint32_t *out_is_tool);
 
 /* syscall exported by gameos_stubs.skprx (active only inside GameOS) */
 uint32_t gameosRuntimeGetVersion(void);

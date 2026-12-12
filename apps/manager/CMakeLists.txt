@@ -62,25 +62,34 @@ add_custom_command(
 )
 add_custom_target(gameos_rco ALL DEPENDS ${OUT_RES_DIR}/gameos_plugin.rco)
 
-# Content-hashed payload stamp (covers both 3.60-CEX and 3.65-CEX payloads)
+# Content-hashed payload stamp (covers 3.60 & 3.65 CEX and TOOL payloads)
 set(STAMP_INPUTS
   ${GAMEOS_BUILD_DIR}/boot/loader/gameos_loader.skprx
   ${GAMEOS_ROOT}/config/psp2config.txt
   ${GAMEOS_ROOT}/config/psp2cfg_n.txt
+  ${GAMEOS_ROOT}/config/psp2cfg_t360.txt
+  ${GAMEOS_ROOT}/config/psp2cfg_t365.txt
   ${GAMEOS_BUILD_DIR}/kernel/net_ps_stub/net_ps_stub.skprx
 )
 foreach(FW 360 365)
   list(APPEND STAMP_INPUTS
     ${GAMEOS_BUILD_DIR}/patched_${FW}/nsbl.bin
     ${GAMEOS_BUILD_DIR}/patched_${FW}/nsbl_net.bin
+    ${GAMEOS_BUILD_DIR}/patched_${FW}/nsbl_tool.bin
     ${GAMEOS_BUILD_DIR}/patched_${FW}/boot_bundle.bin
     ${GAMEOS_BUILD_DIR}/patched_${FW}/boot_bundle_venezia.bin
     ${GAMEOS_BUILD_DIR}/patched_${FW}/boot_bundle_net.bin
     ${GAMEOS_BUILD_DIR}/patched_${FW}/boot_bundle_venezia_net.bin
+    ${GAMEOS_BUILD_DIR}/patched_${FW}/boot_bundle_tool.bin
+    ${GAMEOS_BUILD_DIR}/patched_${FW}/boot_bundle_tool_venezia.bin
+    ${GAMEOS_BUILD_DIR}/patched_${FW}/boot_bundle_tool_net.bin
+    ${GAMEOS_BUILD_DIR}/patched_${FW}/boot_bundle_tool_venezia_net.bin
     ${GAMEOS_BUILD_DIR}/patched_${FW}/appmgr.skprx
     ${GAMEOS_BUILD_DIR}/kernel/supervisor_${FW}/gameos.skprx
     ${GAMEOS_BUILD_DIR}/kernel/stubs_${FW}/gameos_stubs.skprx
+    ${GAMEOS_BUILD_DIR}/kernel/stubs_${FW}/gameos_stubs_t.skprx
     ${GAMEOS_BUILD_DIR}/patched_${FW}/kd/av_config.skprx
+    ${GAMEOS_BUILD_DIR}/patched_${FW}/kd/coredump.skprx
     ${GAMEOS_BUILD_DIR}/patched_${FW}/kd/power.skprx
     ${GAMEOS_BUILD_DIR}/patched_${FW}/kd/net_ps.skprx
     ${GAMEOS_BUILD_DIR}/patched_${FW}/kd/sysmodule_net.skprx
@@ -88,6 +97,9 @@ foreach(FW 360 365)
     ${GAMEOS_BUILD_DIR}/patched_${FW}/us/libshellsvc.suprx
   )
 endforeach()
+list(APPEND STAMP_INPUTS
+  ${GAMEOS_BUILD_DIR}/patched_365/kd/net_ps_dev.skprx
+)
 
 add_custom_command(
   OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/sync_stamp.txt
@@ -163,13 +175,20 @@ foreach(FW 360 365)
   list(APPEND VPK_FW_FILES
     FILE ${P}/nsbl.bin                                      ${D}/nsbl.bin
     FILE ${P}/nsbl_net.bin                                  ${D}/nsbl_net.bin
+    FILE ${P}/nsbl_tool.bin                                 ${D}/nsbl_tool.bin
     FILE ${P}/boot_bundle.bin                               ${D}/boot_bundle.bin
     FILE ${P}/boot_bundle_venezia.bin                       ${D}/boot_bundle_venezia.bin
     FILE ${P}/boot_bundle_net.bin                           ${D}/boot_bundle_net.bin
     FILE ${P}/boot_bundle_venezia_net.bin                   ${D}/boot_bundle_venezia_net.bin
+    FILE ${P}/boot_bundle_tool.bin                          ${D}/boot_bundle_tool.bin
+    FILE ${P}/boot_bundle_tool_venezia.bin                  ${D}/boot_bundle_tool_venezia.bin
+    FILE ${P}/boot_bundle_tool_net.bin                      ${D}/boot_bundle_tool_net.bin
+    FILE ${P}/boot_bundle_tool_venezia_net.bin              ${D}/boot_bundle_tool_venezia_net.bin
+    FILE ${GAMEOS_ROOT}/config/psp2cfg_t${FW}.txt           ${D}/psp2cfg_t.txt
     FILE ${P}/appmgr.skprx                                  ${D}/appmgr.skprx
     FILE ${GAMEOS_BUILD_DIR}/kernel/supervisor_${FW}/gameos.skprx ${D}/gameos.skprx
     FILE ${GAMEOS_BUILD_DIR}/kernel/stubs_${FW}/gameos_stubs.skprx ${D}/gameos_stubs.skprx
+    FILE ${GAMEOS_BUILD_DIR}/kernel/stubs_${FW}/gameos_stubs_t.skprx ${D}/gameos_stubs_t.skprx
     FILE ${P}/kd/clockgen.skprx                             ${D}/kd/clockgen.skprx
     FILE ${P}/kd/idstorage.skprx                            ${D}/kd/idstorage.skprx
     FILE ${P}/kd/ctrl.skprx                                 ${D}/kd/ctrl.skprx
@@ -191,6 +210,7 @@ foreach(FW 360 365)
     FILE ${P}/kd/gpu_es4.skprx                              ${D}/kd/gpu_es4.skprx
     FILE ${P}/kd/gpuinit_es4.skprx                          ${D}/kd/gpuinit_es4.skprx
     FILE ${P}/kd/av_config.skprx                            ${D}/kd/av_config.skprx
+    FILE ${P}/kd/coredump.skprx                             ${D}/kd/coredump.skprx
     FILE ${P}/kd/fios2.skprx                                ${D}/kd/fios2.skprx
     FILE ${P}/kd/pfsmgr.skprx                               ${D}/kd/pfsmgr.skprx
     FILE ${P}/kd/net_ps.skprx                               ${D}/kd/net_ps.skprx
@@ -201,6 +221,9 @@ foreach(FW 360 365)
     FILE ${P}/us/libshellsvc.suprx                          ${D}/us/libshellsvc.suprx
   )
 endforeach()
+list(APPEND VPK_FW_FILES
+  FILE ${GAMEOS_BUILD_DIR}/patched_365/kd/net_ps_dev.skprx  data/fw365/kd/net_ps_dev.skprx
+)
 
 # Multi-eboot VPK: eboot.bin (GameOS Manager) + memtest.self + 3.60 & 3.65 payloads
 vita_create_vpk(GameOS.vpk ${VITA_TITLEID} eboot.bin

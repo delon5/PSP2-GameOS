@@ -21,7 +21,7 @@ enum {
 	UDCD_DEVICE_INFO_SIZE          = 0x40,
 
 	MODLIST_FLAGS_ALL              = 0xFF,
-	MAX_KERNEL_MODS                = 96,
+	MAX_KERNEL_MODS                = 160,
 	GPU_PDE_COUNT                  = 1024,
 	GPU_CTX_WALK_LIMIT             = 32,
 
@@ -223,6 +223,8 @@ out:
 	return ret;
 }
 
+#ifndef GAMEOS_STUBS_TOOL
+
 int gameos_stub_ret0(void)
 {
 	return GAMEOS_STUBS_OK;
@@ -278,12 +280,16 @@ int stub_udcd_u_701c87cf(void *user_info)
 	return GAMEOS_STUBS_ERR_ENODEV;
 }
 
+#endif /* !GAMEOS_STUBS_TOOL */
+
 int gameosStubsRegisterCrashHandler(GameosCrashTriggerFn handler)
 {
 	g_crash_handler = handler;
 	__sync_synchronize();
 	return GAMEOS_STUBS_OK;
 }
+
+#ifndef GAMEOS_STUBS_TOOL
 
 int stub_coredump_097aa37d(void)
 {
@@ -594,6 +600,8 @@ STUB_ENODEV(stub_wlan_u_826dc04f);
 STUB_ENODEV(stub_wlan_u_aa2e46f6);
 STUB_ENODEV(stub_wlan_u_dbe8aef2);
 
+#endif /* !GAMEOS_STUBS_TOOL */
+
 static volatile int g_stubs_started = 0;
 
 int _start(SceSize args, void *argp) __attribute__((weak, alias("module_start")));
@@ -603,15 +611,18 @@ int module_start(SceSize args, void *argp)
 	(void)args;
 	(void)argp;
 
+#ifndef GAMEOS_STUBS_TOOL
 	/*
 	 * Register coredump callbacks in SceSysroot (mirroring SceCoredump):
 	 * without coredumpAddThread (0x9DCD0894), SceSysrootForDriver_DABD4A47
 	 * returns -ENOENT inside threadMgrExcpHandlerCfunc_3 and skips
 	 * SceAppMgr's processDebugSuspendHook (_sceAppMgrAbort).
+	 * On TOOL units, real coredump.skprx owns these SceSysroot hooks.
 	 */
 	gameosSysrootSetCoredumpTrigger(stub_coredump_a7d214a7);
 	gameosSysrootSetCoredumpCancel(stub_coredump_340856f7);
 	gameosSysrootSetCoredumpAddThread(stub_coredump_add_thread);
+#endif
 
 	g_stubs_started = 1;
 	return SCE_KERNEL_START_SUCCESS;
@@ -622,9 +633,11 @@ int module_stop(SceSize args, void *argp)
 	(void)args;
 	(void)argp;
 
+#ifndef GAMEOS_STUBS_TOOL
 	gameosSysrootSetCoredumpTrigger(NULL);
 	gameosSysrootSetCoredumpCancel(NULL);
 	gameosSysrootSetCoredumpAddThread(NULL);
+#endif
 
 	return SCE_KERNEL_STOP_SUCCESS;
 }

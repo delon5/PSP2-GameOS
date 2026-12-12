@@ -55,8 +55,9 @@ enum {
 
 	MODLIST_FLAGS_ALL         = 0xFF,
 	PHYMEM_VISIBILITY_ALL     = 5,
-	MAX_KERNEL_MODS           = 96,
+	MAX_KERNEL_MODS           = 160,
 	MAX_PROC_MODS             = 32,
+	MAX_PROC_PIDS             = 32,
 	MAX_PHYMEM_PARTS          = 32,
 	MAX_PHYMEM_SEGS           = 16,
 
@@ -65,7 +66,9 @@ enum {
 	DST_OFFSET_MIN            = 60,
 
 	GCD_POLL_TRIES            = 50,
+	GCD_POLL_TRIES_HOST0      = 15,
 	STOCK_UX0_POLL_TRIES      = 30,
+	HOST0_STAT_POLL_TRIES     = 150,
 	POLL_STEP_US              = 100 * 1000,
 	POST_LAUNCH_LOG_TICKS     = 20,
 
@@ -130,12 +133,30 @@ static GameosVfsMountData g_uma0_xmc = {
 
 static char              g_log_buf[8192];
 static int               g_log_len          = 0;
+static int               g_is_tool          = 0;
 static int               g_ux0_ready        = 0;
 static int               g_ux0_is_sd2vita   = 0;
 static int               g_uma0_ready       = 0;
 static int               g_has_net_ps       = 0;
 static volatile int      g_exit_requested   = 0;
 static volatile uint32_t g_resume_count     = 0;
+
+/* TOOL host0: DevKit standby framebuffer state */
+#define KMEM_TYPE_ROOT_NC_RW		0x10208006u
+#define STANDBY_RGBA(r, g, b, a) \
+	((uint32_t)(r) | ((uint32_t)(g) << 8) | ((uint32_t)(b) << 16) | ((uint32_t)(a) << 24))
+#define STANDBY_COL_BG				STANDBY_RGBA( 14,  18,  24, 255)
+#define STANDBY_COL_CARD			STANDBY_RGBA( 20,  27,  38, 255)
+#define STANDBY_COL_BORDER			STANDBY_RGBA( 52,  68,  92, 255)
+#define STANDBY_COL_DIVIDER			STANDBY_RGBA( 36,  48,  64, 255)
+#define STANDBY_COL_TEXT			STANDBY_RGBA(238, 244, 255, 255)
+#define STANDBY_COL_MUTED			STANDBY_RGBA(140, 156, 180, 255)
+#define STANDBY_COL_CYAN			STANDBY_RGBA(110, 198, 255, 255)
+#define STANDBY_COL_MINT			STANDBY_RGBA(124, 212, 160, 255)
+#define STANDBY_COL_YELLOW			STANDBY_RGBA(246, 204,  70, 255)
+
+static SceUID             g_standby_fb_uid  = INVALID_UID;
+static SceDisplayFrameBuf g_standby_fb;
 
 /* suspend/resume sysevent & universal escape hatch state */
 static SceUID            g_sysevent_uid     = INVALID_UID;
@@ -300,9 +321,9 @@ static int find_iofilemgr_segments(
 	return SUPERVISOR_ERR_NOT_FOUND;
 }
 
-static void wait_for_gcd_devices(int *has_part, int *has_entire, int *has_xmc)
+static void wait_for_gcd_devices(int max_tries, int *has_part, int *has_entire, int *has_xmc)
 {
-	for (int tries = 0; tries < GCD_POLL_TRIES; tries++) {
+	for (int tries = 0; tries < max_tries; tries++) {
 		*has_part   = blkdev_exists("sdstor0:gcd-pp-act-a");
 		*has_entire = blkdev_exists("sdstor0:gcd-lp-act-entire");
 		*has_xmc    = blkdev_exists("sdstor0:xmc-lp-ign-userext");
@@ -368,13 +389,15 @@ static int redirect_mount(GameosMountPoint *mp, int id, GameosVfsMountData *data
 	return ksceIoMount(id, NULL, 0, 0, 0, 0);
 }
 
-static int setup_sd2vita_storage(void)
+static int setup_sd2vita_storage(int quick_poll)
 {
 	int has_part   = 0;
 	int has_entire = 0;
 	int has_xmc    = 0;
 
-	wait_for_gcd_devices(&has_part, &has_entire, &has_xmc);
+	wait_for_gcd_devices(
+		quick_poll ? GCD_POLL_TRIES_HOST0 : GCD_POLL_TRIES,
+		&has_part, &has_entire, &has_xmc);
 	log_printf(
 		"[storage] devices: gcd-pp-act-a=%d gcd-lp-act-entire=%d xmc=%d\n",
 		has_part, has_entire, has_xmc);
@@ -517,12 +540,14 @@ static int gameos_sys_event_handler(int resume, int eventid, void *args, void *o
 	}
 
 	if (resume == 0 && ev == GAMEOS_SYSEVENT_SUSPEND_COMMIT) {
-		gameos_savestate_on_sysevent(0, eventid);
+		if (!g_is_tool)
+			gameos_savestate_on_sysevent(0, eventid);
 		return 0;
 	}
 
 	if (resume == 1 && ev == GAMEOS_SYSEVENT_RESUME_START) {
-		gameos_savestate_on_sysevent(1, eventid);
+		if (!g_is_tool)
+			gameos_savestate_on_sysevent(1, eventid);
 		return 0;
 	}
 
@@ -531,7 +556,8 @@ static int gameos_sys_event_handler(int resume, int eventid, void *args, void *o
 		gameos_overlay_on_resume();
 		if (g_uma0_ready)
 			gameosVfsNotifyDeviceStatus(MNT_ID_UMA0);
-		gameos_savestate_on_sysevent(1, eventid);
+		if (!g_is_tool)
+			gameos_savestate_on_sysevent(1, eventid);
 		return 0;
 	}
 
@@ -775,17 +801,299 @@ static void log_kernel_plugins(void)
 	}
 
 	log_printf(
-		"[kern] modules=%u net_ps=%d taihen=%d kubridge=%d fdfix=%d capunlocker=%d\n",
+		"[kern] unit=%s modules=%u net_ps=%d taihen=%d kubridge=%d fdfix=%d capunlocker=%d\n",
+		g_is_tool ? "TOOL" : "CEX",
 		(unsigned)num, has_net, has_tai, has_ku, has_fd, has_cap);
 }
 
-static SceUID launch_target_app(int storage_ret, char *out_target, size_t out_target_sz)
+/* TOOL host0: Target Manager standby screen and external process discovery */
+
+static int is_host0_wait_target(const char *path)
 {
-	read_boot_target(out_target, out_target_sz);
-	log_printf("[launch] target='%s' storage_ret=0x%08x\n", out_target, storage_ret);
+	if (!path)
+		return 0;
+
+	return strcmp(path, GAMEOS_BOOT_CFG_HOST0_WAIT) == 0 ||
+	       strcmp(path, "host0:/") == 0 ||
+	       strcmp(path, "host0") == 0;
+}
+
+static int is_host0_file_target(const char *path)
+{
+	if (!path || is_host0_wait_target(path))
+		return 0;
+
+	return strncmp(path, "host0:", 6) == 0;
+}
+
+static void standby_fill_rect(
+	const SceDisplayFrameBuf *fb,
+	int x, int y, int w, int h,
+	uint32_t col)
+{
+	if (x < 0) {
+		w += x;
+		x = 0;
+	}
+	if (y < 0) {
+		h += y;
+		y = 0;
+	}
+	if (x + w > (int)fb->width)
+		w = (int)fb->width - x;
+	if (y + h > (int)fb->height)
+		h = (int)fb->height - y;
+	if (w <= 0 || h <= 0)
+		return;
+
+	uint32_t *base = (uint32_t *)fb->base;
+	for (int yy = 0; yy < h; yy++) {
+		uint32_t *row = base + (uint32_t)(y + yy) * fb->pitch + (uint32_t)x;
+		for (int xx = 0; xx < w; xx++)
+			row[xx] = col;
+	}
+}
+
+static void standby_draw_str(
+	const SceDisplayFrameBuf *fb,
+	int x, int y,
+	uint32_t col,
+	const char *s)
+{
+	uint32_t *base = (uint32_t *)fb->base;
+
+	while (*s) {
+		const uint8_t *glyph = gameos_overlay_font_glyph(*s++);
+		for (int row = 0; row < 14; row++) {
+			int py = y + row;
+			if ((unsigned)py >= fb->height)
+				continue;
+
+			uint8_t bits = glyph[row];
+			if (!bits)
+				continue;
+
+			uint32_t *dst = base + (uint32_t)py * fb->pitch;
+			for (int cx = 0; cx < 8; cx++) {
+				if ((bits & (0x80u >> cx)) == 0)
+					continue;
+				int px = x + cx;
+				if ((unsigned)px < fb->width)
+					dst[px] = col;
+			}
+		}
+		x += 8;
+	}
+}
+
+static void standby_draw_centered(
+	const SceDisplayFrameBuf *fb,
+	int y,
+	uint32_t col,
+	const char *s)
+{
+	int len = (int)strlen(s);
+	int x   = ((int)fb->width - len * 8) >> 1;
+	if (x < 8)
+		x = 8;
+	standby_draw_str(fb, x, y, col, s);
+}
+
+static void standby_render_screen(
+	const SceDisplayFrameBuf *fb,
+	const char *headline,
+	const char *subline)
+{
+	int w = (int)fb->width;
+	int h = (int)fb->height;
+
+	standby_fill_rect(fb, 0, 0, w, h, STANDBY_COL_BG);
+
+	int card_w = (w >= 800) ? 620 : (w - 24);
+	int card_h = (h >= 400) ? 236 : (h - 32);
+	int cx     = (w - card_w) >> 1;
+	int cy     = (h - card_h) >> 1;
+
+	standby_fill_rect(fb, cx,              cy,              card_w, card_h, STANDBY_COL_CARD);
+	standby_fill_rect(fb, cx,              cy,              card_w, 1,      STANDBY_COL_BORDER);
+	standby_fill_rect(fb, cx,              cy + card_h - 1, card_w, 1,      STANDBY_COL_BORDER);
+	standby_fill_rect(fb, cx,              cy,              1,      card_h, STANDBY_COL_BORDER);
+	standby_fill_rect(fb, cx + card_w - 1, cy,              1,      card_h, STANDBY_COL_BORDER);
+	standby_fill_rect(fb, cx,              cy,              4,      card_h, STANDBY_COL_CYAN);
+
+	uint32_t main_mb  = 0;
+	uint32_t main_pa  = 0;
+	uint32_t cdram_mb = 0;
+	GameosBudgetInfo bi;
+	memset(&bi, 0, sizeof(bi));
+	bi.size = sizeof(bi);
+	if (gameosGetBudgetInfo(g_budget_game, &bi) == 0) {
+		main_mb  = bi.part[GAMEOS_BUDGET_PART_MAIN].psize  >> 20;
+		main_pa  = bi.part[GAMEOS_BUDGET_PART_MAIN].pbase;
+		cdram_mb = bi.part[GAMEOS_BUDGET_PART_CDRAM].psize >> 20;
+	}
+
+	uint32_t gpu_core = 0;
+	uint32_t gpu_mp   = 0;
+	gameosPowerGetGpuClockFrequencyInternal(&gpu_core, &gpu_mp);
+
+	char budget_line[80];
+	snprintf(
+		budget_line, sizeof(budget_line),
+		"Main: %u MiB @ 0x%08x  |  CDRAM: %u MiB  |  %d/%d/%u MHz",
+		(unsigned)main_mb, (unsigned)main_pa, (unsigned)cdram_mb,
+		gameosPowerGetArmClockFrequency(),
+		gameosPowerGetBusClockFrequency(),
+		(unsigned)gpu_core);
+
+	standby_draw_centered(fb, cy + 24,  STANDBY_COL_CYAN,   "GameOS DevKit Mode (TOOL)");
+	standby_fill_rect(fb, cx + 20, cy + 50, card_w - 40, 1, STANDBY_COL_DIVIDER);
+	standby_draw_centered(fb, cy + 68,  STANDBY_COL_TEXT,   headline);
+	standby_draw_centered(fb, cy + 94,  STANDBY_COL_MINT,   subline);
+	standby_draw_centered(fb, cy + 128, STANDBY_COL_YELLOW, budget_line);
+	standby_draw_centered(fb, cy + 154, STANDBY_COL_MUTED,  "DECI4P  |  host0:  |  Razor  |  Coredump active");
+	standby_fill_rect(fb, cx + 20, cy + 184, card_w - 40, 1, STANDBY_COL_DIVIDER);
+	standby_draw_centered(fb, cy + 200, STANDBY_COL_MUTED,  "[PS] GameOS Menu    |    [L + PS + SELECT] Exit to Stock OS");
+}
+
+static void standby_fb_present(const char *headline, const char *subline)
+{
+	int head = gameos_overlay_get_primary_head();
+
+	if (g_standby_fb_uid < 0) {
+		static const struct {
+			uint32_t w;
+			uint32_t h;
+			uint32_t pitch;
+			uint32_t alloc_sz;
+		} modes[2] = {
+			{ 960u, 544u, 960u, 0x200000u },
+			{ 480u, 272u, 512u, 0x088000u },
+		};
+
+		for (int i = 0; i < 2; i++) {
+			SceUID uid = gameosKernelAllocMemBlock(
+				"SceGameOSDevKitFb", KMEM_TYPE_ROOT_NC_RW, modes[i].alloc_sz, NULL);
+			if (uid < 0)
+				continue;
+
+			void *base = NULL;
+			if (gameosKernelGetMemBlockBase(uid, &base) != 0 || !base) {
+				gameosKernelFreeMemBlock(uid);
+				continue;
+			}
+
+			memset(base, 0, modes[i].alloc_sz);
+			memset(&g_standby_fb, 0, sizeof(g_standby_fb));
+			g_standby_fb.size        = sizeof(g_standby_fb);
+			g_standby_fb.base        = base;
+			g_standby_fb.pitch       = modes[i].pitch;
+			g_standby_fb.pixelformat = SCE_DISPLAY_PIXELFORMAT_A8B8G8R8;
+			g_standby_fb.width       = modes[i].w;
+			g_standby_fb.height      = modes[i].h;
+			g_standby_fb_uid         = uid;
+			break;
+		}
+	}
+
+	if (g_standby_fb_uid < 0 || !g_standby_fb.base)
+		return;
+
+	standby_render_screen(&g_standby_fb, headline, subline);
+	gameosDisplaySetOwner(head, 1, SCE_KERNEL_PROCESS_ID);
+	gameosDisplaySetOwner(head, 0, SCE_KERNEL_PROCESS_ID);
+	gameosDisplaySetFrameBufInternal(head, 0, &g_standby_fb, SCE_DISPLAY_SETBUF_IMMEDIATE);
+	gameos_overlay_set_standby_fb(&g_standby_fb);
+}
+
+static void standby_fb_release(void)
+{
+	gameos_overlay_set_standby_fb(NULL);
+
+	if (g_standby_fb_uid >= 0) {
+		gameosKernelFreeMemBlock(g_standby_fb_uid);
+		g_standby_fb_uid = INVALID_UID;
+	}
+	memset(&g_standby_fb, 0, sizeof(g_standby_fb));
+}
+
+static SceUID find_active_user_process(void)
+{
+	void *proc_cls = NULL;
+	if (gameosKernelFindClassByName("SceUIDProcessClass", &proc_cls) < 0 || !proc_cls)
+		return INVALID_UID;
+
+	SceUID pids[MAX_PROC_PIDS];
+	int    num = 0;
+	if (gameosGUIDGetUIDVectorByClass(proc_cls, PHYMEM_VISIBILITY_ALL, pids, MAX_PROC_PIDS, &num) < 0)
+		return INVALID_UID;
+
+	if (num > MAX_PROC_PIDS)
+		num = MAX_PROC_PIDS;
+
+	for (int i = 0; i < num; i++) {
+		SceUID pid = pids[i];
+		if (pid <= 0 || pid == SCE_KERNEL_PROCESS_ID)
+			continue;
+
+		int pstatus = 0;
+		if (ksceKernelGetProcessStatus(pid, &pstatus) >= 0 &&
+		    (uint32_t)pstatus != GAMEOS_PROCESS_STATE_EXITED)
+			return pid;
+	}
+
+	return INVALID_UID;
+}
+
+static int wait_for_host0_file(const char *path)
+{
+	SceIoStat st;
+	if (ksceIoGetstat(path, &st) >= 0)
+		return 0;
+
+	log_printf("[host0] waiting for '%s' (up to 15s)...\n", path);
+	log_flush();
+
+	standby_fb_present("Waiting for host0: connection...", path);
+
+	uint32_t last_resumes = g_resume_count;
+	for (int tries = 0; tries < HOST0_STAT_POLL_TRIES; tries++) {
+		if (g_exit_requested)
+			return -1;
+
+		if (g_resume_count != last_resumes) {
+			last_resumes = g_resume_count;
+			standby_fb_present("Waiting for host0: connection...", path);
+		}
+
+		if (ksceIoGetstat(path, &st) >= 0) {
+			log_printf("[host0] target became ready after %dms (size=%u)\n",
+				   tries * 100, (unsigned)st.st_size);
+			return 0;
+		}
+
+		ksceKernelDelayThreadCB(POLL_STEP_US);
+	}
+
+	log_printf("[host0] timed out waiting for '%s'\n", path);
+	return -1;
+}
+
+static SceUID launch_target_app(
+	const char *target_path,
+	int storage_ret)
+{
+	log_printf("[launch] target='%s' storage_ret=0x%08x\n", target_path, storage_ret);
+
+	if (is_host0_file_target(target_path)) {
+		if (wait_for_host0_file(target_path) < 0)
+			return INVALID_UID;
+		gameos_overlay_on_suspend();
+		standby_fb_release();
+	}
 
 	SceIoStat st;
-	int sret = ksceIoGetstat(out_target, &st);
+	int sret = ksceIoGetstat(target_path, &st);
 	log_printf("[launch] stat target: ret=0x%08x size=%u\n", sret, (unsigned)st.st_size);
 	log_flush();
 
@@ -794,7 +1102,7 @@ static SceUID launch_target_app(int storage_ret, char *out_target, size_t out_ta
 	opt.size = sizeof(opt);
 
 	SceUID pid = ksceAppMgrLaunchAppByPath(
-		out_target, NULL, 0, 0, (const SceAppMgrLaunchParam *)&opt, NULL);
+		target_path, NULL, 0, 0, (const SceAppMgrLaunchParam *)&opt, NULL);
 	log_printf("[launch] ksceAppMgrLaunchAppByPath -> pid/err=0x%08x\n", pid);
 	log_flush();
 
@@ -820,7 +1128,7 @@ static ExitReason wait_for_app_exit(SceUID pid)
 			log_flush();
 		}
 
-		if (gameos_crash_is_pending()) {
+		if (!g_is_tool && gameos_crash_is_pending()) {
 			log_printf("[exit] app pid=0x%08x crashed -> invoking crash handler\n", pid);
 			return EXIT_APP_CRASHED;
 		}
@@ -843,10 +1151,81 @@ static ExitReason wait_for_app_exit(SceUID pid)
 		}
 
 		log_printf(
-			"[exit] app pid=0x%08x ended (ret=0x%08x st=%d resumes=%u) -> cold reset\n",
+			"[exit] app pid=0x%08x ended (ret=0x%08x st=%d resumes=%u)\n",
 			pid, psret, pstatus, (unsigned)g_resume_count);
 		return EXIT_APP_ENDED;
 	}
+}
+
+static void run_devkit_host0_loop(void)
+{
+	log_printf("[host0] entering persistent DevKit Target Manager wait mode\n");
+	log_flush();
+
+	uint32_t launch_seq = 0;
+
+	while (!g_exit_requested) {
+		gameos_overlay_set_app_pid(INVALID_UID);
+		standby_fb_present(
+			"Ready for host0: / Target Manager launch",
+			"Launch an app from Visual Studio, ProDG, or psp2run");
+
+		uint32_t last_resumes = g_resume_count;
+		SceUID   ext_pid      = INVALID_UID;
+
+		while (!g_exit_requested) {
+			if (g_resume_count != last_resumes) {
+				last_resumes = g_resume_count;
+				standby_fb_present(
+					"Ready for host0: / Target Manager launch",
+					"Launch an app from Visual Studio, ProDG, or psp2run");
+			}
+
+			ext_pid = find_active_user_process();
+			if (ext_pid > 0)
+				break;
+
+			ksceKernelDelayThreadCB(POLL_STEP_US);
+		}
+
+		if (g_exit_requested)
+			break;
+
+		/* Release standby FB cleanly and hand display/OSD to the launched app */
+		gameos_overlay_on_suspend();
+		standby_fb_release();
+
+		launch_seq++;
+		char titleid[32];
+		memset(titleid, 0, sizeof(titleid));
+		gameosSysrootGetProcessTitleId(ext_pid, titleid, sizeof(titleid) - 1u);
+
+		log_printf(
+			"[host0] session #%u attached to pid=0x%08x title='%s'\n",
+			(unsigned)launch_seq, ext_pid, titleid[0] ? titleid : "?");
+		log_flush();
+
+		gameos_overlay_set_app_pid(ext_pid);
+		ExitReason reason = wait_for_app_exit(ext_pid);
+		if (reason == EXIT_OSD_REQUEST) {
+			gameos_overlay_show_exiting(ext_pid);
+			log_flush();
+			ksceKernelDelayThread(BANNER_RESET_DELAY_US);
+			gameos_overlay_stop();
+			return;
+		}
+
+		log_printf("[host0] session #%u ended; returning to DevKit Ready mode\n",
+			   (unsigned)launch_seq);
+		log_flush();
+	}
+
+	/* User requested Exit GameOS from standby screen */
+	gameos_overlay_show_exiting(INVALID_UID);
+	log_flush();
+	ksceKernelDelayThread(BANNER_RESET_DELAY_US);
+	standby_fb_release();
+	gameos_overlay_stop();
 }
 
 static int gameos_main_thread(SceSize args, void *argp)
@@ -857,37 +1236,51 @@ static int gameos_main_thread(SceSize args, void *argp)
 	/* wait for sysstatemgr afterBoot() before mounting and launching */
 	ksceKernelDelayThread(BOOT_SETTLE_US);
 
+	g_is_tool = gameosSblAimgrIsTool() ? 1 : 0;
+
 	resolve_budget_uids();
-	log_printf("=== PS Vita GameOS Boot ===\n");
+	log_printf("=== PS Vita GameOS Boot (%s) ===\n", g_is_tool ? "TOOL" : "CEX");
 	log_kernel_plugins();
 	log_printf("[mem] Pre-launch budgets:\n");
 	log_budget("KERNEL", g_budget_kernel);
 	log_budget("SHELL",  g_budget_shell);
 	log_budget("GAME",   g_budget_game);
+	if (g_is_tool)
+		log_all_phymemparts();
 	log_flush();
 
-	int storage_ret = setup_sd2vita_storage();
+	char target_path[256];
+	memset(target_path, 0, sizeof(target_path));
+	read_boot_target(target_path, sizeof(target_path));
+
+	int host0_mode  = g_is_tool && (is_host0_wait_target(target_path) || is_host0_file_target(target_path));
+	int storage_ret = setup_sd2vita_storage(host0_mode);
 	int is_12h      = init_rtc_timezone();
 
-	uint32_t active_profile = g_has_net_ps ? GAMEOS_PROFILE_NETWORK : GAMEOS_PROFILE_DEFAULT;
-	GameosBudgetInfo gbi;
-	memset(&gbi, 0, sizeof(gbi));
-	gbi.size = sizeof(gbi);
-	if (gameosGetBudgetInfo(g_budget_game, &gbi) == 0 &&
-	    gbi.part[GAMEOS_BUDGET_PART_PHYCONT].psize >= (16u * 1024u * 1024u))
-		active_profile |= 1u;
+	if (!g_is_tool) {
+		uint32_t active_profile = g_has_net_ps ? GAMEOS_PROFILE_NETWORK : GAMEOS_PROFILE_DEFAULT;
+		GameosBudgetInfo gbi;
+		memset(&gbi, 0, sizeof(gbi));
+		gbi.size = sizeof(gbi);
+		if (gameosGetBudgetInfo(g_budget_game, &gbi) == 0 &&
+		    gbi.part[GAMEOS_BUDGET_PART_PHYCONT].psize >= (16u * 1024u * 1024u))
+			active_profile |= 1u;
 
-	int ss_ret = gameos_savestate_init(
-		g_ux0_is_sd2vita,
-		active_profile,
-		g_budget_kernel,
-		g_budget_shell,
-		g_budget_game,
-		gameos_overlay_show_toast);
-	log_printf("[savestate] init=%d sd2vita=%d profile=%u\n",
-	           ss_ret, g_ux0_is_sd2vita, (unsigned)active_profile);
+		int ss_ret = gameos_savestate_init(
+			g_ux0_is_sd2vita,
+			active_profile,
+			g_budget_kernel,
+			g_budget_shell,
+			g_budget_game,
+			gameos_overlay_show_toast);
+		log_printf("[savestate] init=%d sd2vita=%d profile=%u\n",
+			   ss_ret, g_ux0_is_sd2vita, (unsigned)active_profile);
 
-	gameos_overlay_set_callbacks(osd_exit_cb, gameos_savestate_save);
+		gameos_overlay_set_callbacks(osd_exit_cb, gameos_savestate_save);
+	} else {
+		log_printf("[savestate] disabled on TOOL\n");
+		gameos_overlay_set_callbacks(osd_exit_cb, NULL);
+	}
 
 	GameosOverlayLog ovl;
 	gameos_overlay_start(is_12h, &ovl);
@@ -900,35 +1293,78 @@ static int gameos_main_thread(SceSize args, void *argp)
 
 	configure_power_for_gameos();
 	start_escape_hatch();
-	gameos_crash_init();
+	if (!g_is_tool)
+		gameos_crash_init();
+	else
+		log_printf("[crash] using native TOOL coredump + DECI4P\n");
 	log_flush();
 
-	char target_path[256];
-	memset(target_path, 0, sizeof(target_path));
-
-	SceUID pid = launch_target_app(storage_ret, target_path, sizeof(target_path));
-	if (pid < 0) {
-		log_printf("[exit] launch failed; cold-resetting to stock in 3s...\n");
-		log_flush();
-		gameos_crash_shutdown();
-		gameos_savestate_shutdown();
+	/* Persistent TOOL Target Manager / host0: wait mode */
+	if (g_is_tool && is_host0_wait_target(target_path)) {
+		run_devkit_host0_loop();
 		stop_escape_hatch();
 		if (g_sysevent_uid >= 0) {
 			gameosKernelUnregisterSysEventHandler(g_sysevent_uid);
 			g_sysevent_uid = INVALID_UID;
 		}
-		gameos_overlay_stop();
-		ksceKernelDelayThreadCB(FAIL_RESET_DELAY_US);
+		kscePowerRequestColdReset();
+		return 0;
+	}
+
+	SceUID pid = launch_target_app(target_path, storage_ret);
+	if (pid < 0) {
+		standby_fb_release();
+		if (g_is_tool && is_host0_file_target(target_path) && !g_exit_requested) {
+			log_printf("[host0] direct launch failed; falling back to DevKit Ready mode\n");
+			log_flush();
+			run_devkit_host0_loop();
+		} else {
+			log_printf("[exit] launch failed; cold-resetting to stock in 3s...\n");
+			log_flush();
+			if (!g_is_tool) {
+				gameos_crash_shutdown();
+				gameos_savestate_shutdown();
+			}
+			stop_escape_hatch();
+			if (g_sysevent_uid >= 0) {
+				gameosKernelUnregisterSysEventHandler(g_sysevent_uid);
+				g_sysevent_uid = INVALID_UID;
+			}
+			gameos_overlay_stop();
+			ksceKernelDelayThreadCB(FAIL_RESET_DELAY_US);
+			kscePowerRequestColdReset();
+			return 0;
+		}
+		stop_escape_hatch();
+		if (g_sysevent_uid >= 0) {
+			gameosKernelUnregisterSysEventHandler(g_sysevent_uid);
+			g_sysevent_uid = INVALID_UID;
+		}
 		kscePowerRequestColdReset();
 		return 0;
 	}
 
 	gameos_overlay_set_app_pid(pid);
-	gameos_savestate_set_active_game(pid, target_path);
+	if (!g_is_tool)
+		gameos_savestate_set_active_game(pid, target_path);
 
 	ExitReason reason = wait_for_app_exit(pid);
 
-	if (reason == EXIT_APP_CRASHED) {
+	/* On TOOL, direct host0: launches stay in DevKit Ready mode after exit */
+	if (g_is_tool && is_host0_file_target(target_path) && reason == EXIT_APP_ENDED) {
+		log_printf("[host0] direct host0: app ended; entering DevKit Ready mode\n");
+		log_flush();
+		run_devkit_host0_loop();
+		stop_escape_hatch();
+		if (g_sysevent_uid >= 0) {
+			gameosKernelUnregisterSysEventHandler(g_sysevent_uid);
+			g_sysevent_uid = INVALID_UID;
+		}
+		kscePowerRequestColdReset();
+		return 0;
+	}
+
+	if (reason == EXIT_APP_CRASHED && !g_is_tool) {
 		gameos_overlay_on_suspend();
 		gameos_crash_handle(g_ux0_ready, &g_exit_requested);
 		char summary[192];
@@ -938,19 +1374,22 @@ static int gameos_main_thread(SceSize args, void *argp)
 		log_flush();
 		ksceKernelDelayThread(EXIT_FLUSH_DELAY_US);
 	} else if (reason == EXIT_OSD_REQUEST) {
-		gameos_crash_shutdown();
+		if (!g_is_tool)
+			gameos_crash_shutdown();
 		gameos_overlay_show_exiting(pid);
 		log_flush();
 		ksceKernelDelayThread(BANNER_RESET_DELAY_US);
 		gameos_overlay_stop();
 	} else {
-		gameos_crash_shutdown();
+		if (!g_is_tool)
+			gameos_crash_shutdown();
 		gameos_overlay_stop();
 		log_flush();
 		ksceKernelDelayThread(EXIT_FLUSH_DELAY_US);
 	}
 
-	gameos_savestate_shutdown();
+	if (!g_is_tool)
+		gameos_savestate_shutdown();
 	stop_escape_hatch();
 	if (g_sysevent_uid >= 0) {
 		gameosKernelUnregisterSysEventHandler(g_sysevent_uid);

@@ -272,6 +272,7 @@ int      gameosKernelFreeMemBlock(SceUID uid);
 int      gameosKernelProcessGetContext(SceUID pid, GameosKernelProcessContext **ctx);
 int      gameosKernelVAtoPA(const void *va, uintptr_t *pa);
 void     gameosKernelDcacheCleanInvalidateRange(void *start, unsigned int size);
+int      gameosSblAimgrIsTool(void);
 int      gameosSblAimgrIsGenuineDolce(void);
 int      gameosSysrootGetProcessTitleId(SceUID pid, char *titleid, SceSize len);
 

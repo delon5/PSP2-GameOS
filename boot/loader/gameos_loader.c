@@ -28,7 +28,7 @@
 
 extern int ksceKernelGetModuleInfoByAddr(uintptr_t addr, SceKernelModuleInfo *info);
 
-#define GAMEOS_LOADER_VERSION			0x00010401u
+#define GAMEOS_LOADER_VERSION			0x00010500u
 
 /* kernel thread access level & FATFS class modes */
 #define KERNEL_ACCESS_LEVEL				0x80
@@ -141,6 +141,33 @@ static const LoaderProfileFiles s_profile_files[GAMEOS_PROFILE_COUNT] = {
 		.nsbl_path   = GAMEOS_NSBL_NET_PATH,
 		.bundle_path = GAMEOS_BUNDLE_VENEZIA_NET_PATH,
 		.config_path = "ur0:gameos/psp2cfg_n.txt",
+		.has_network = 1,
+	},
+};
+
+static const LoaderProfileFiles s_tool_profile_files[GAMEOS_PROFILE_COUNT] = {
+	[GAMEOS_PROFILE_DEFAULT] = {
+		.nsbl_path   = GAMEOS_NSBL_TOOL_PATH,
+		.bundle_path = GAMEOS_BUNDLE_TOOL_DEFAULT_PATH,
+		.config_path = "ur0:gameos/psp2cfg_t.txt",
+		.has_network = 1,
+	},
+	[GAMEOS_PROFILE_VENEZIA] = {
+		.nsbl_path   = GAMEOS_NSBL_TOOL_PATH,
+		.bundle_path = GAMEOS_BUNDLE_TOOL_VENEZIA_PATH,
+		.config_path = "ur0:gameos/psp2cfg_t.txt",
+		.has_network = 1,
+	},
+	[GAMEOS_PROFILE_NETWORK] = {
+		.nsbl_path   = GAMEOS_NSBL_TOOL_PATH,
+		.bundle_path = GAMEOS_BUNDLE_TOOL_NET_PATH,
+		.config_path = "ur0:gameos/psp2cfg_t.txt",
+		.has_network = 1,
+	},
+	[GAMEOS_PROFILE_VENEZIA_NETWORK] = {
+		.nsbl_path   = GAMEOS_NSBL_TOOL_PATH,
+		.bundle_path = GAMEOS_BUNDLE_TOOL_VENEZIA_NET_PATH,
+		.config_path = "ur0:gameos/psp2cfg_t.txt",
 		.has_network = 1,
 	},
 };
@@ -353,6 +380,31 @@ static void release_stage_buf(void)
 	}
 }
 
+static void remap_boot_paths_for_tool(GameosBootRequest *req)
+{
+	if (!ksceSblAimgrIsTool())
+		return;
+
+	if (strcmp(req->nsbl_path, GAMEOS_NSBL_DEFAULT_PATH) == 0 ||
+	    strcmp(req->nsbl_path, GAMEOS_NSBL_NET_PATH) == 0) {
+		snprintf(req->nsbl_path, sizeof(req->nsbl_path), "%s", GAMEOS_NSBL_TOOL_PATH);
+	}
+
+	if (strcmp(req->bundle_path, GAMEOS_BUNDLE_DEFAULT_PATH) == 0) {
+		snprintf(req->bundle_path, sizeof(req->bundle_path), "%s",
+			 GAMEOS_BUNDLE_TOOL_DEFAULT_PATH);
+	} else if (strcmp(req->bundle_path, GAMEOS_BUNDLE_VENEZIA_PATH) == 0) {
+		snprintf(req->bundle_path, sizeof(req->bundle_path), "%s",
+			 GAMEOS_BUNDLE_TOOL_VENEZIA_PATH);
+	} else if (strcmp(req->bundle_path, GAMEOS_BUNDLE_NET_PATH) == 0) {
+		snprintf(req->bundle_path, sizeof(req->bundle_path), "%s",
+			 GAMEOS_BUNDLE_TOOL_NET_PATH);
+	} else if (strcmp(req->bundle_path, GAMEOS_BUNDLE_VENEZIA_NET_PATH) == 0) {
+		snprintf(req->bundle_path, sizeof(req->bundle_path), "%s",
+			 GAMEOS_BUNDLE_TOOL_VENEZIA_NET_PATH);
+	}
+}
+
 static int stage_boot_payload(const GameosBootRequest *req, uintptr_t *out_monitor_pa)
 {
 	if (trampoline_bin_len > TRAMPOLINE_MAX_SIZE)
@@ -361,6 +413,9 @@ static int stage_boot_payload(const GameosBootRequest *req, uintptr_t *out_monit
 	int fw_ok = installed_fw_matches_host();
 	if (fw_ok < 0)
 		return fw_ok;
+
+	GameosBootRequest resolved = *req;
+	remap_boot_paths_for_tool(&resolved);
 
 	release_stage_buf();
 
@@ -404,7 +459,7 @@ static int stage_boot_payload(const GameosBootRequest *req, uintptr_t *out_monit
 
 	uint32_t nsbl_size = 0;
 	ret = read_entire_file(
-		req->nsbl_path,
+		resolved.nsbl_path,
 		stage_va + GAMEOS_OFF_NSBL,
 		GAMEOS_MAX_NSBL_SIZE,
 		&nsbl_size);
@@ -412,9 +467,9 @@ static int stage_boot_payload(const GameosBootRequest *req, uintptr_t *out_monit
 		goto fail;
 
 	uint32_t bundle_size = 0;
-	if (req->bundle_path[0] != '\0') {
+	if (resolved.bundle_path[0] != '\0') {
 		ret = read_entire_file(
-			req->bundle_path,
+			resolved.bundle_path,
 			stage_va + GAMEOS_OFF_BUNDLE,
 			GAMEOS_MAX_BUNDLE_SIZE,
 			&bundle_size);
@@ -444,10 +499,21 @@ fail:
 
 static int check_profile_installed_kernel(uint32_t profile)
 {
-	static const char *const common_files[] = {
+	static const char *const common_cex_files[] = {
 		"ur0:gameos/appmgr.skprx",
 		"ur0:gameos/gameos.skprx",
 		"ur0:gameos/gameos_stubs.skprx",
+		"ur0:gameos/kd/power.skprx",
+		"ur0:gameos/kd/sysmodule_net.skprx",
+		"ur0:gameos/us/libnetctl.suprx",
+		"ur0:gameos/us/libshellsvc.suprx",
+	};
+	static const char *const common_tool_files[] = {
+		"ur0:gameos/appmgr.skprx",
+		"ur0:gameos/gameos.skprx",
+		"ur0:gameos/gameos_stubs_t.skprx",
+		"ur0:gameos/kd/av_config.skprx",
+		"ur0:gameos/kd/coredump.skprx",
 		"ur0:gameos/kd/power.skprx",
 		"ur0:gameos/kd/sysmodule_net.skprx",
 		"ur0:gameos/us/libnetctl.suprx",
@@ -457,6 +523,30 @@ static int check_profile_installed_kernel(uint32_t profile)
 	if (installed_fw_matches_host() < 0)
 		return 0;
 
+	if (ksceSblAimgrIsTool()) {
+		const LoaderProfileFiles *pf = &s_tool_profile_files[profile];
+
+		if (!kernel_file_exists(pf->nsbl_path) ||
+		    !kernel_file_exists(pf->bundle_path) ||
+		    !kernel_file_exists(pf->config_path))
+			return 0;
+
+		for (size_t i = 0; i < sizeof(common_tool_files) / sizeof(common_tool_files[0]); i++) {
+			if (!kernel_file_exists(common_tool_files[i]))
+				return 0;
+		}
+
+		uint32_t host_mm = detect_real_fw_kernel() & FW_MAJOR_MINOR_MASK;
+		const char *net_mod = (host_mm == (GAMEOS_FW_365 & FW_MAJOR_MINOR_MASK))
+			? "ur0:gameos/kd/net_ps_dev.skprx"
+			: "ur0:gameos/kd/net_ps.skprx";
+
+		if (!kernel_file_exists(net_mod))
+			return 0;
+
+		return 1;
+	}
+
 	const LoaderProfileFiles *pf = &s_profile_files[profile];
 
 	if (!kernel_file_exists(pf->nsbl_path) ||
@@ -464,8 +554,8 @@ static int check_profile_installed_kernel(uint32_t profile)
 	    !kernel_file_exists(pf->config_path))
 		return 0;
 
-	for (size_t i = 0; i < sizeof(common_files) / sizeof(common_files[0]); i++) {
-		if (!kernel_file_exists(common_files[i]))
+	for (size_t i = 0; i < sizeof(common_cex_files) / sizeof(common_cex_files[0]); i++) {
+		if (!kernel_file_exists(common_cex_files[i]))
 			return 0;
 	}
 
@@ -510,6 +600,19 @@ int gameosLoaderGetRealFwVersion(uint32_t *out_fw)
 	EXIT_SYSCALL(state);
 
 	return (fw != GAMEOS_FW_UNKNOWN) ? GAMEOS_OK : GAMEOS_ERR_NO_KBL_PARAM;
+}
+
+int gameosLoaderGetUnitType(uint32_t *out_is_tool)
+{
+	uint32_t state;
+
+	ENTER_SYSCALL(state);
+	uint32_t is_tool = ksceSblAimgrIsTool() ? 1u : 0u;
+	if (out_is_tool)
+		ksceKernelCopyToUser(out_is_tool, &is_tool, sizeof(is_tool));
+	EXIT_SYSCALL(state);
+
+	return GAMEOS_OK;
 }
 
 int gameosLoaderCheckProfile(uint32_t profile)
@@ -695,6 +798,10 @@ static int stage_load_state_payload(
 	const GameosLoadStateRequest *req,
 	uintptr_t *out_monitor_pa)
 {
+	/* Save states are disabled on TOOL (1 GiB RAM) units for now. */
+	if (ksceSblAimgrIsTool())
+		return GAMEOS_ERR_UNSUPPORTED_TOOL;
+
 	if (load_state_trampoline_bin_len > TRAMPOLINE_MAX_SIZE ||
 	    savestate_bin_len > STAGE_MAX_LOAD_PAYLOAD)
 		return GAMEOS_ERR_TRAMPOLINE_SIZE;

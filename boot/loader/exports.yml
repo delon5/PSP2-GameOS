@@ -15,5 +15,6 @@ GameosLoader:
         - gameosLoaderCheckProfile
         - gameosLoaderWriteBootCfg
         - gameosLoaderGetRealFwVersion
+        - gameosLoaderGetUnitType
         - gameosLoaderLoadState
         - gameosLoaderRestoreSavedata

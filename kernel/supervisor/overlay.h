@@ -30,6 +30,8 @@ typedef struct GameosOverlayLog {
 
 void           gameos_overlay_set_game_budget(SceUID budget_uid);
 void           gameos_overlay_set_app_pid(SceUID app_pid);
+void           gameos_overlay_set_standby_fb(const SceDisplayFrameBuf *fb);
+int            gameos_overlay_get_primary_head(void);
 void           gameos_overlay_set_callbacks(
 	GameosOverlayExitCb      exit_cb,
 	GameosOverlaySaveStateCb save_cb);

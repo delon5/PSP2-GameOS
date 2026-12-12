@@ -6,9 +6,10 @@
 
 VITASDK     ?= /usr/local/vitasdk
 PAF_VITASDK ?= $(VITASDK)
-FW_DIR      ?=
-FW_365_DIR  ?= $(FW_DIR)
-FW_360_DIR  ?=
+FW_DIR          ?=
+FW_365_DIR      ?= $(FW_DIR)
+FW_365_TOOL_DIR ?=
+FW_360_DIR      ?=
 MKFSELF     ?=
 CXML_TOOL   ?= psp2cxml-tool
 
@@ -98,7 +99,7 @@ loader: trampoline load_trampoline savestate
 	$(CMAKE) --build $(BUILD)/boot/loader
 
 patch: nsbl_hooks
-	VITASDK=$(VITASDK) FW_VER=365 FW_DIR=$(FW_365_DIR) MKFSELF=$(MKFSELF) python3 tools/patch_365.py
+	VITASDK=$(VITASDK) FW_VER=365 FW_DIR=$(FW_365_DIR) FW_TOOL_DIR=$(FW_365_TOOL_DIR) MKFSELF=$(MKFSELF) python3 tools/patch_365.py
 	VITASDK=$(VITASDK) FW_VER=360 FW_DIR=$(FW_360_DIR) MKFSELF=$(MKFSELF) python3 tools/patch_365.py
 
 stubs: stubs_360 stubs_365
@@ -124,6 +125,7 @@ nid_check: loader supervisor stubs net_ps_stub
 		$(BUILD)/kernel/supervisor_365/gameos.velf
 	FW_VER=3.65 FW_DIR=$(FW_365_DIR) python3 tools/check_nids_365.py \
 		$(BUILD)/kernel/stubs_365/gameos_stubs.velf \
+		$(BUILD)/kernel/stubs_365/gameos_stubs_t.velf \
 		$(BUILD)/kernel/net_ps_stub/net_ps_stub.velf
 	FW_VER=3.60 FW_DIR=$(FW_360_DIR) python3 tools/check_nids_365.py --allow-taihen \
 		--extra-elf $(BUILD)/kernel/stubs_360/gameos_stubs.velf \
@@ -131,6 +133,7 @@ nid_check: loader supervisor stubs net_ps_stub
 		$(BUILD)/kernel/supervisor_360/gameos.velf
 	FW_VER=3.60 FW_DIR=$(FW_360_DIR) python3 tools/check_nids_365.py \
 		$(BUILD)/kernel/stubs_360/gameos_stubs.velf \
+		$(BUILD)/kernel/stubs_360/gameos_stubs_t.velf \
 		$(BUILD)/kernel/net_ps_stub/net_ps_stub.velf
 
 memtest: stubs

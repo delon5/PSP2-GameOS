@@ -42,3 +42,18 @@ vita_create_self(gameos_stubs.skprx gameos_stubs
 )
 
 vita_create_stubs(stubs gameos_stubs ${CMAKE_CURRENT_SOURCE_DIR}/exports.yml KERNEL)
+
+# TOOL variant: exports only GameosRuntime + GameosStubsForKernel so real Sony
+# drivers (usbd, udcd, bt, camera, coredump, etc.) load with zero NID collisions.
+add_executable(gameos_stubs_t gameos_stubs.c)
+target_compile_definitions(gameos_stubs_t PRIVATE GAMEOS_STUBS_TOOL=1)
+target_link_libraries(gameos_stubs_t
+  ${STUBS_DIR}/libSceSysmemForDriver${STUB_SFX}_stub.a
+  ${STUBS_DIR}/libSceModulemgrForKernel${STUB_SFX}_stub.a
+  ${STUBS_DIR}/libSceThreadmgrForDriver${STUB_SFX}_stub.a
+)
+
+vita_create_self(gameos_stubs_t.skprx gameos_stubs_t
+  CONFIG ${CMAKE_CURRENT_SOURCE_DIR}/exports_tool.yml
+  UNSAFE
+)

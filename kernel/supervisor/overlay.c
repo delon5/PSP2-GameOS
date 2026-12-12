@@ -72,7 +72,7 @@ enum {
 
 	FB_MIN_W             = 320,
 	FB_MIN_H             = 200,
-	MAX_KERNEL_MODS      = 96,
+	MAX_KERNEL_MODS      = 160,
 	MODLIST_ALL          = 0xFF,
 
 	OVERLAY_PRIO         = 0x3C,
@@ -220,6 +220,10 @@ static int                      g_primary_head     = 0;
 static int                      g_is_12h           = 0;
 static SceDisplayFrameBuf       g_last_fb;
 static volatile int             g_last_fb_valid    = 0;
+static SceDisplayFrameBuf       g_standby_fb;
+static volatile int             g_standby_fb_active = 0;
+static volatile int             g_osd_dirty        = 0;
+static int                      g_osd_standby_drawn = 0;
 
 static SceUID                   g_game_budget_uid  = GAMEOS_BUDGET_GAME;
 static volatile SceUID          g_app_pid          = INVALID_UID;
@@ -240,6 +244,7 @@ static volatile int             g_menu_save_valid  = 0;
 static SceDisplayFrameBuf       g_menu_save_fb;
 static int                      g_menu_save_x      = 0;
 static int                      g_menu_save_y      = 0;
+static int                      g_menu_save_h      = MENU_H;
 static char                     g_menu_status[48]  = { 0 };
 static uint32_t                 g_menu_status_col  = COL_MUTED;
 static uint64_t                 g_menu_status_end  = 0;
@@ -855,6 +860,20 @@ static void render_save_confirm(void)
 	g_menu_dirty = 1;
 }
 
+static int menu_item_enabled(MenuItem item)
+{
+	if (item == MENU_ITEM_SAVE_STATE && g_save_cb == NULL)
+		return 0;
+	return 1;
+}
+
+static int menu_visible_height(void)
+{
+	if (g_menu_confirm_save || g_save_cb != NULL)
+		return MENU_H;
+	return MENU_H - MENU_ROW_STEP;
+}
+
 static void render_menu(uint64_t now)
 {
 	if (!g_menu_buf[0] || !g_menu_buf[1])
@@ -866,13 +885,16 @@ static void render_menu(uint64_t now)
 	}
 
 	int back = 1 - g_menu_front;
-	Canvas c = { g_menu_buf[back], MENU_W, MENU_H };
+	int mh   = menu_visible_height();
+	int fdiv = mh - (MENU_H - MENU_FOOTER_DIV_Y);
+	int ftxt = mh - (MENU_H - MENU_FOOTER_TEXT_Y);
+	Canvas c = { g_menu_buf[back], MENU_W, mh };
 
 	cv_fill_panel(&c, COL_BG, COL_BORDER);
 
 	/* header strip inside top border */
 	for (int y = 1; y < MENU_HEADER_H; y++) {
-		int inset = corner_inset(y, MENU_H);
+		int inset = corner_inset(y, mh);
 		cv_fill_rect(&c, inset + 1, y, MENU_W - (inset + 1) * 2, 1, COL_MENU_HEADER);
 	}
 	cv_draw_str(&c, 14, 7, COL_CYAN, "GameOS");
@@ -899,10 +921,15 @@ static void render_menu(uint64_t now)
 	cv_fill_rect(&c, 10, MENU_HEADER_H, MENU_W - 20, 1, COL_DIVIDER);
 
 	/* menu rows */
+	int vis_row = 0;
 	for (int i = 0; i < MENU_ITEM_COUNT; i++) {
-		int ry  = MENU_ROW_Y0 + i * MENU_ROW_STEP;
+		if (!menu_item_enabled((MenuItem)i))
+			continue;
+
+		int ry  = MENU_ROW_Y0 + vis_row * MENU_ROW_STEP;
 		int ty  = ry + 4;
 		int sel = (i == g_menu_sel);
+		vis_row++;
 
 		if (sel) {
 			uint32_t accent = (i == MENU_ITEM_EXIT) ? COL_RED : COL_CYAN;
@@ -919,7 +946,8 @@ static void render_menu(uint64_t now)
 
 		switch (i) {
 		case MENU_ITEM_RESUME:
-			cv_draw_str(&c, 20, ty, label_col, "Resume Game");
+			cv_draw_str(&c, 20, ty, label_col,
+				    (g_app_pid > 0) ? "Resume Game" : "Close Menu");
 			break;
 
 		case MENU_ITEM_SAVE_STATE:
@@ -963,13 +991,13 @@ static void render_menu(uint64_t now)
 	}
 
 	/* footer divider and status/hint */
-	cv_fill_rect(&c, 10, MENU_FOOTER_DIV_Y, MENU_W - 20, 1, COL_DIVIDER);
+	cv_fill_rect(&c, 10, fdiv, MENU_W - 20, 1, COL_DIVIDER);
 
 	if (g_menu_status[0] != '\0' && (g_menu_status_end == 0 || now < g_menu_status_end)) {
-		cv_draw_str_centered(&c, MENU_FOOTER_TEXT_Y, g_menu_status_col, g_menu_status);
+		cv_draw_str_centered(&c, ftxt, g_menu_status_col, g_menu_status);
 	} else {
 		g_menu_status[0] = '\0';
-		cv_draw_str_centered(&c, MENU_FOOTER_TEXT_Y, COL_MUTED, "D-Pad:Nav  X:Select  O/PS:Close");
+		cv_draw_str_centered(&c, ftxt, COL_MUTED, "D-Pad:Nav  X:Select  O/PS:Close");
 	}
 
 	__sync_synchronize();
@@ -1001,6 +1029,42 @@ static void render_exit_banner(void)
 
 /* display hook and framebuffer blitting */
 
+static void copy_to_fb_row(SceUID pid, void *dst, const void *src, SceSize bytes)
+{
+	if (pid == SCE_KERNEL_PROCESS_ID)
+		memcpy(dst, src, bytes);
+	else if (pid == PID_CURRENT)
+		gameosKernelCopyToUser(dst, src, bytes);
+	else
+		gameosKernelCopyToUserProc(pid, dst, src, bytes);
+}
+
+static int copy_from_fb_row(SceUID pid, void *dst, const void *src, SceSize bytes)
+{
+	if (pid == SCE_KERNEL_PROCESS_ID) {
+		memcpy(dst, src, bytes);
+		return 0;
+	}
+	return gameosKernelCopyFromUserProc(pid, dst, src, bytes);
+}
+
+static int get_static_fb_target(SceUID *out_pid, SceDisplayFrameBuf *out_fb)
+{
+	if (g_app_pid > 0 && g_last_fb_valid && g_last_fb.base) {
+		*out_pid = g_app_pid;
+		*out_fb  = g_last_fb;
+		return 1;
+	}
+
+	if (g_standby_fb_active && g_standby_fb.base) {
+		*out_pid = SCE_KERNEL_PROCESS_ID;
+		*out_fb  = g_standby_fb;
+		return 1;
+	}
+
+	return 0;
+}
+
 static void blit_rounded_fb(
 	SceUID pid,
 	const SceDisplayFrameBuf *fb,
@@ -1024,29 +1088,26 @@ static void blit_rounded_fb(
 		const uint32_t *src_row = src + line * w + inset;
 		SceSize         bytes   = (SceSize)copy_px * sizeof(uint32_t);
 
-		if (pid == PID_CURRENT)
-			gameosKernelCopyToUser(dst_row, src_row, bytes);
-		else
-			gameosKernelCopyToUserProc(pid, dst_row, src_row, bytes);
+		copy_to_fb_row(pid, dst_row, src_row, bytes);
 	}
 }
 
-static void capture_menu_backdrop(SceUID pid, const SceDisplayFrameBuf *fb, int dst_x, int dst_y)
+static void capture_menu_backdrop(SceUID pid, const SceDisplayFrameBuf *fb, int dst_x, int dst_y, int mh)
 {
-	if (!g_menu_save_buf || pid <= 0 || !fb || !fb->base)
+	if (!g_menu_save_buf || pid <= 0 || !fb || !fb->base || mh <= 0 || mh > MENU_H)
 		return;
-	if (dst_x < 0 || dst_y < 0 || dst_x + MENU_W > (int)fb->width || dst_y + MENU_H > (int)fb->height)
+	if (dst_x < 0 || dst_y < 0 || dst_x + MENU_W > (int)fb->width || dst_y + mh > (int)fb->height)
 		return;
 
 	const uint32_t *base = (const uint32_t *)fb->base;
 	uint32_t pitch = fb->pitch;
 
-	for (int line = 0; line < MENU_H; line++) {
+	for (int line = 0; line < mh; line++) {
 		const uint32_t *src_row = base + (uint32_t)(dst_y + line) * pitch + (uint32_t)dst_x;
 		uint32_t       *dst_row = g_menu_save_buf + line * MENU_W;
 		SceSize         bytes   = (SceSize)MENU_W * sizeof(uint32_t);
 
-		if (gameosKernelCopyFromUserProc(pid, dst_row, src_row, bytes) < 0) {
+		if (copy_from_fb_row(pid, dst_row, src_row, bytes) < 0) {
 			g_menu_save_valid = 0;
 			return;
 		}
@@ -1055,6 +1116,7 @@ static void capture_menu_backdrop(SceUID pid, const SceDisplayFrameBuf *fb, int 
 	g_menu_save_fb    = *fb;
 	g_menu_save_x     = dst_x;
 	g_menu_save_y     = dst_y;
+	g_menu_save_h     = mh;
 	g_menu_save_valid = 1;
 }
 
@@ -1063,27 +1125,59 @@ static void restore_menu_backdrop(SceUID pid)
 	if (!g_menu_save_valid || !g_menu_save_buf || pid <= 0 || !g_menu_save_fb.base)
 		return;
 
-	blit_rounded_fb(pid, &g_menu_save_fb, g_menu_save_buf, MENU_W, MENU_H, g_menu_save_x, g_menu_save_y);
+	blit_rounded_fb(pid, &g_menu_save_fb, g_menu_save_buf, MENU_W, g_menu_save_h, g_menu_save_x, g_menu_save_y);
 	g_menu_save_valid = 0;
 }
 
 static void paint_menu_if_static_fb(uint64_t now)
 {
-	SceUID pid = g_app_pid;
-	if (!g_menu_visible || pid <= 0 || !g_last_fb_valid || !g_last_fb.base)
+	if (!g_menu_visible)
 		return;
 
-	uint64_t last_flip = g_fps_last_ts;
-	if (last_flip != 0 && now > last_flip && (now - last_flip) < STATIC_FB_GRACE_US)
+	SceUID pid = INVALID_UID;
+	SceDisplayFrameBuf fb;
+	if (!get_static_fb_target(&pid, &fb))
 		return;
 
-	SceDisplayFrameBuf fb = g_last_fb;
+	if (pid != SCE_KERNEL_PROCESS_ID) {
+		uint64_t last_flip = g_fps_last_ts;
+		if (last_flip != 0 && now > last_flip && (now - last_flip) < STATIC_FB_GRACE_US)
+			return;
+	}
+
 	int f  = g_menu_front;
+	int mh = menu_visible_height();
 	int mx = ((int)fb.width  - MENU_W) >> 1;
-	int my = ((int)fb.height - MENU_H) >> 1;
+	int my = ((int)fb.height - mh)     >> 1;
 
 	if (g_menu_buf[f])
-		blit_rounded_fb(pid, &fb, g_menu_buf[f], MENU_W, MENU_H, mx, my);
+		blit_rounded_fb(pid, &fb, g_menu_buf[f], MENU_W, mh, mx, my);
+}
+
+static void paint_osd_on_standby_fb(int visible)
+{
+	if (!g_standby_fb_active || g_app_pid > 0 || !g_standby_fb.base)
+		return;
+
+	SceDisplayFrameBuf fb = g_standby_fb;
+	int ox = ((int)fb.width - OSD_W) >> 1;
+	int oy = (fb.width >= OSD_TOP_MIN_W) ? 14 : ((int)fb.height - OSD_H - 12);
+
+	if (visible) {
+		int f = g_osd_front;
+		if (g_osd_buf[f]) {
+			blit_rounded_fb(SCE_KERNEL_PROCESS_ID, &fb, g_osd_buf[f], OSD_W, OSD_H, ox, oy);
+			g_osd_standby_drawn = 1;
+		}
+	} else if (g_osd_standby_drawn) {
+		uint32_t *base = (uint32_t *)fb.base;
+		for (int line = 0; line < OSD_H; line++) {
+			uint32_t *row = base + (uint32_t)(oy + line) * fb.pitch + (uint32_t)ox;
+			for (int x = 0; x < OSD_W; x++)
+				row[x] = COL_BG;
+		}
+		g_osd_standby_drawn = 0;
+	}
 }
 
 static int is_valid_primary_fb(int head, int index, const SceDisplayFrameBuf *fb)
@@ -1162,11 +1256,12 @@ static void composite_frame(const SceDisplayFrameBuf *fb)
 	}
 
 	if (g_menu_visible) {
-		int f = g_menu_front;
+		int f  = g_menu_front;
+		int mh = menu_visible_height();
 		if (g_menu_buf[f]) {
 			int mx = ((int)fb->width  - MENU_W) >> 1;
-			int my = ((int)fb->height - MENU_H) >> 1;
-			blit_rounded_fb(PID_CURRENT, fb, g_menu_buf[f], MENU_W, MENU_H, mx, my);
+			int my = ((int)fb->height - mh)     >> 1;
+			blit_rounded_fb(PID_CURRENT, fb, g_menu_buf[f], MENU_W, mh, mx, my);
 		}
 	}
 }
@@ -1262,6 +1357,31 @@ void gameos_overlay_set_game_budget(SceUID budget_uid)
 void gameos_overlay_set_app_pid(SceUID app_pid)
 {
 	g_app_pid = app_pid;
+	if (app_pid <= 0)
+		g_last_fb_valid = 0;
+}
+
+void gameos_overlay_set_standby_fb(const SceDisplayFrameBuf *fb)
+{
+	if (fb && fb->base) {
+		g_standby_fb        = *fb;
+		g_last_fb_valid     = 0;
+		g_menu_save_valid   = 0;
+		g_osd_standby_drawn = 0;
+		__sync_synchronize();
+		g_standby_fb_active = 1;
+	} else {
+		g_standby_fb_active = 0;
+		g_osd_standby_drawn = 0;
+		g_menu_save_valid   = 0;
+		__sync_synchronize();
+		memset(&g_standby_fb, 0, sizeof(g_standby_fb));
+	}
+}
+
+int gameos_overlay_get_primary_head(void)
+{
+	return g_primary_head;
 }
 
 void gameos_overlay_set_callbacks(
@@ -1336,6 +1456,7 @@ static void apply_volume_step(int delta, uint64_t now)
 	render_vol_osd();
 	g_osd_until   = now + OSD_TIMEOUT_US;
 	g_osd_visible = 1;
+	g_osd_dirty   = 1;
 }
 
 static void toggle_volume_mute(uint64_t now)
@@ -1353,6 +1474,7 @@ static void toggle_volume_mute(uint64_t now)
 	render_vol_osd();
 	g_osd_until   = now + OSD_TIMEOUT_US;
 	g_osd_visible = 1;
+	g_osd_dirty   = 1;
 }
 
 static uint32_t query_max_brightness(void)
@@ -1391,6 +1513,7 @@ static void apply_brightness_step(int dir, uint64_t now, int show_toast)
 		render_brt_osd();
 		g_osd_until   = now + OSD_TIMEOUT_US;
 		g_osd_visible = 1;
+		g_osd_dirty   = 1;
 	}
 }
 
@@ -1490,12 +1613,16 @@ static void open_menu(uint64_t now)
 	g_menu_confirm_save = 0;
 	g_confirm_sel       = 0;
 	g_menu_status[0]    = '\0';
+	if (!menu_item_enabled((MenuItem)g_menu_sel))
+		g_menu_sel = MENU_ITEM_RESUME;
 
-	if (g_last_fb_valid && g_last_fb.base) {
-		SceDisplayFrameBuf fb = g_last_fb;
+	SceUID fb_pid = INVALID_UID;
+	SceDisplayFrameBuf fb;
+	if (get_static_fb_target(&fb_pid, &fb)) {
+		int mh = menu_visible_height();
 		int mx = ((int)fb.width  - MENU_W) >> 1;
-		int my = ((int)fb.height - MENU_H) >> 1;
-		capture_menu_backdrop(g_app_pid, &fb, mx, my);
+		int my = ((int)fb.height - mh)     >> 1;
+		capture_menu_backdrop(fb_pid, &fb, mx, my, mh);
 	}
 
 	render_menu(now);
@@ -1516,11 +1643,18 @@ static void close_menu(uint64_t now, int immediate_release)
 	__sync_synchronize();
 	flush_dirty_settings();
 
-	uint64_t last_flip = g_fps_last_ts;
-	if (last_flip == 0 || (now > last_flip && (now - last_flip) >= STATIC_FB_GRACE_US))
-		restore_menu_backdrop(g_app_pid);
-	else
+	SceUID fb_pid = INVALID_UID;
+	SceDisplayFrameBuf fb;
+	if (get_static_fb_target(&fb_pid, &fb)) {
+		uint64_t last_flip = g_fps_last_ts;
+		if (fb_pid == SCE_KERNEL_PROCESS_ID ||
+		    last_flip == 0 || (now > last_flip && (now - last_flip) >= STATIC_FB_GRACE_US))
+			restore_menu_backdrop(fb_pid);
+		else
+			g_menu_save_valid = 0;
+	} else {
 		g_menu_save_valid = 0;
+	}
 
 	if (immediate_release)
 		release_input_hijack_now();
@@ -1677,7 +1811,11 @@ static void handle_menu_input(
 	}
 
 	if (vstep != 0) {
-		g_menu_sel = (g_menu_sel + vstep + MENU_ITEM_COUNT) % MENU_ITEM_COUNT;
+		for (int tries = 0; tries < MENU_ITEM_COUNT; tries++) {
+			g_menu_sel = (g_menu_sel + vstep + MENU_ITEM_COUNT) % MENU_ITEM_COUNT;
+			if (menu_item_enabled((MenuItem)g_menu_sel))
+				break;
+		}
 		render_menu(now);
 	}
 
@@ -1796,7 +1934,11 @@ static int overlay_thread(SceSize args, void *argp)
 
 		if (g_osd_visible && now >= g_osd_until) {
 			g_osd_visible = 0;
+			paint_osd_on_standby_fb(0);
 			flush_dirty_settings();
+		} else if (g_osd_visible && g_osd_dirty) {
+			paint_osd_on_standby_fb(1);
+			g_osd_dirty = 0;
 		}
 
 		if ((g_hud_visible || g_menu_visible) && (now - last_metrics_ts) >= METRICS_INTERVAL_US) {
@@ -2043,14 +2185,19 @@ void gameos_overlay_show_exiting(SceUID app_pid)
 	g_exiting_visible = 1;
 	__sync_synchronize();
 
-	/* paint immediately in case the running app is idle/static */
-	if (app_pid <= 0 || !g_last_fb_valid || !g_last_fb.base)
+	/* paint immediately in case the running app is idle/static or DevKit standby is active */
+	SceUID fb_pid = INVALID_UID;
+	SceDisplayFrameBuf fb;
+	if (app_pid > 0 && g_last_fb_valid && g_last_fb.base) {
+		fb_pid = app_pid;
+		fb     = g_last_fb;
+	} else if (!get_static_fb_target(&fb_pid, &fb)) {
 		return;
+	}
 
-	SceDisplayFrameBuf fb = g_last_fb;
 	int ex = ((int)fb.width  - EXIT_W) >> 1;
 	int ey = ((int)fb.height - EXIT_H) >> 1;
-	blit_rounded_fb(app_pid, &fb, g_exit_buf, EXIT_W, EXIT_H, ex, ey);
+	blit_rounded_fb(fb_pid, &fb, g_exit_buf, EXIT_W, EXIT_H, ex, ey);
 }
 
 void gameos_overlay_stop(void)

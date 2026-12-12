@@ -135,11 +135,37 @@ static const char *const s_fw_payload_files[] = {
 	"us/libshellsvc.suprx",
 };
 
-/* firmware-independent payload files installed from app0:data/ */
+/* firmware-independent payload files installed from app0:data/ (CEX only) */
 static const char *const s_shared_payload_files[] = {
 	"psp2config.txt",
 	"psp2cfg_n.txt",
 	"kd/net_ps_stub.skprx",
+};
+
+/* TOOL-specific firmware payload files installed from app0:data/fw360/ or fw365/ */
+static const char *const s_tool_fw_payload_files[] = {
+	"nsbl_tool.bin",
+	"boot_bundle_tool.bin",
+	"boot_bundle_tool_venezia.bin",
+	"boot_bundle_tool_net.bin",
+	"boot_bundle_tool_venezia_net.bin",
+	"psp2cfg_t.txt",
+	"appmgr.skprx",
+	"gameos.skprx",
+	"gameos_stubs_t.skprx",
+	"kd/av_config.skprx",
+	"kd/coredump.skprx",
+	"kd/power.skprx",
+	"kd/sysmodule_net.skprx",
+	"us/libnetctl.suprx",
+	"us/libshellsvc.suprx",
+};
+
+static const char *const s_tool_bundle_paths[GAMEOS_PROFILE_COUNT] = {
+	GAMEOS_BUNDLE_TOOL_DEFAULT_PATH,
+	GAMEOS_BUNDLE_TOOL_VENEZIA_PATH,
+	GAMEOS_BUNDLE_TOOL_NET_PATH,
+	GAMEOS_BUNDLE_TOOL_VENEZIA_NET_PATH,
 };
 
 struct ProfileSpec {
@@ -212,9 +238,10 @@ const wchar_t *gameos_profile_full_label(GameosProfile profile)
 	return s_profile_specs[profile].full_label;
 }
 
-#define NUM_FW_PAYLOADS		((int)(sizeof(s_fw_payload_files) / sizeof(s_fw_payload_files[0])))
-#define NUM_SHARED_PAYLOADS	((int)(sizeof(s_shared_payload_files) / sizeof(s_shared_payload_files[0])))
-#define NUM_PAYLOADS		(NUM_FW_PAYLOADS + NUM_SHARED_PAYLOADS)
+#define NUM_FW_PAYLOADS			((int)(sizeof(s_fw_payload_files) / sizeof(s_fw_payload_files[0])))
+#define NUM_SHARED_PAYLOADS		((int)(sizeof(s_shared_payload_files) / sizeof(s_shared_payload_files[0])))
+#define NUM_TOOL_FW_PAYLOADS	((int)(sizeof(s_tool_fw_payload_files) / sizeof(s_tool_fw_payload_files[0])))
+#define NUM_PAYLOADS			(NUM_FW_PAYLOADS + NUM_SHARED_PAYLOADS)
 
 static uint16_t rd16(const uint8_t *p)
 {
@@ -340,9 +367,37 @@ static uint32_t detect_fw_from_flash_self(void)
 	return GAMEOS_FW_UNKNOWN;
 }
 
+static int detect_is_tool_unit(void)
+{
+	/* Layer 1: kernel SceSblAIMgrForDriver::ksceSblAimgrIsTool() */
+	if (is_stub_fn_linked((const void *)gameosLoaderGetUnitType)) {
+		uint32_t is_tool = 0;
+		if (gameosLoaderGetUnitType(&is_tool) == GAMEOS_OK)
+			return is_tool ? 1 : 0;
+	}
+
+	/* Layer 2: TOOL-only modules on read-only os0:/vs0: flash (absent on all CEX) */
+	SceIoStat st;
+	if (sceIoGetstat("os0:kd/deci4p_dfmgr.skprx", &st) >= 0)
+		return 1;
+	if (sceIoGetstat("vs0:sys/external/librazorhud_es4.suprx", &st) >= 0)
+		return 1;
+
+	return 0;
+}
+
+int gameos_is_tool(void)
+{
+	static int s_cached = -1;
+	if (s_cached < 0)
+		s_cached = detect_is_tool_unit();
+	return s_cached;
+}
+
 static void populate_fw_info(GameosFwInfo *out, uint32_t raw_fw, const char *source)
 {
-	out->raw_fw = raw_fw;
+	out->raw_fw  = raw_fw;
+	out->is_tool = gameos_is_tool();
 	sce_paf_snprintf(out->source, sizeof(out->source), "%s", source);
 
 	uint32_t mm = raw_fw & FW_MAJOR_MINOR_MASK;
@@ -736,6 +791,39 @@ int gameos_is_profile_installed(GameosProfile profile)
 		return 0;
 
 	const ProfileSpec &spec = s_profile_specs[profile];
+	SceIoStat st;
+
+	if (fw.is_tool) {
+		static const char *const common_tool[] = {
+			GAMEOS_NSBL_TOOL_PATH,
+			UR0_DIR "/psp2cfg_t.txt",
+			UR0_DIR "/gameos.skprx",
+			UR0_DIR "/gameos_stubs_t.skprx",
+			UR0_DIR "/appmgr.skprx",
+			UR0_DIR "/kd/av_config.skprx",
+			UR0_DIR "/kd/coredump.skprx",
+			UR0_DIR "/kd/power.skprx",
+			UR0_DIR "/kd/sysmodule_net.skprx",
+			UR0_DIR "/us/libnetctl.suprx",
+			UR0_DIR "/us/libshellsvc.suprx",
+			UR0_LOADER_PATH,
+		};
+
+		if (sceIoGetstat(s_tool_bundle_paths[profile], &st) < 0)
+			return 0;
+
+		for (size_t i = 0; i < sizeof(common_tool) / sizeof(common_tool[0]); i++) {
+			if (sceIoGetstat(common_tool[i], &st) < 0)
+				return 0;
+		}
+
+		const char *net_mod = ((fw.raw_fw & FW_MAJOR_MINOR_MASK) == FW_365_MM)
+			? UR0_DIR "/kd/net_ps_dev.skprx"
+			: UR0_DIR "/kd/net_ps.skprx";
+
+		return (sceIoGetstat(net_mod, &st) >= 0) ? 1 : 0;
+	}
+
 	static const char *const common[] = {
 		UR0_DIR "/gameos.skprx",
 		UR0_DIR "/gameos_stubs.skprx",
@@ -748,7 +836,6 @@ int gameos_is_profile_installed(GameosProfile profile)
 		UR0_LOADER_PATH,
 	};
 
-	SceIoStat st;
 	if (sceIoGetstat(spec.nsbl_path,   &st) < 0 ||
 	    sceIoGetstat(spec.bundle_path, &st) < 0 ||
 	    sceIoGetstat(spec.config_path, &st) < 0)
@@ -779,34 +866,72 @@ static int install_payload_files(
 	uint8_t *copy_buf,
 	GameosInstallResult *res)
 {
-	for (int i = 0; i < NUM_FW_PAYLOADS; i++) {
-		char src[128], dst[128];
-		sce_paf_snprintf(src, sizeof(src), "app0:data/%s/%s", fw->data_subdir, s_fw_payload_files[i]);
-		sce_paf_snprintf(dst, sizeof(dst), "%s/%s", UR0_DIR, s_fw_payload_files[i]);
+	if (fw->is_tool) {
+		for (int i = 0; i < NUM_TOOL_FW_PAYLOADS; i++) {
+			char src[128], dst[128];
+			sce_paf_snprintf(
+				src, sizeof(src), "app0:data/%s/%s",
+				fw->data_subdir, s_tool_fw_payload_files[i]);
+			sce_paf_snprintf(
+				dst, sizeof(dst), "%s/%s",
+				UR0_DIR, s_tool_fw_payload_files[i]);
 
-		int r = copy_file(src, dst, copy_buf, COPY_BUF_SZ);
-		if (r < 0) {
+			int r = copy_file(src, dst, copy_buf, COPY_BUF_SZ);
+			if (r < 0) {
+				sce_paf_snprintf(
+					res->error_msg, sizeof(res->error_msg),
+					"Failed to install %s/%s (0x%08X).",
+					fw->data_subdir, s_tool_fw_payload_files[i], r);
+				return r;
+			}
+			res->copied_count++;
+		}
+
+		const char *net_rel = ((fw->raw_fw & FW_MAJOR_MINOR_MASK) == FW_365_MM)
+			? "kd/net_ps_dev.skprx"
+			: "kd/net_ps.skprx";
+		char nsrc[128], ndst[128];
+		sce_paf_snprintf(nsrc, sizeof(nsrc), "app0:data/%s/%s", fw->data_subdir, net_rel);
+		sce_paf_snprintf(ndst, sizeof(ndst), "%s/%s", UR0_DIR, net_rel);
+
+		int nr = copy_file(nsrc, ndst, copy_buf, COPY_BUF_SZ);
+		if (nr < 0) {
 			sce_paf_snprintf(
 				res->error_msg, sizeof(res->error_msg),
-				"Failed to install %s/%s (0x%08X).", fw->data_subdir, s_fw_payload_files[i], r);
-			return r;
+				"Failed to install %s/%s (0x%08X).", fw->data_subdir, net_rel, nr);
+			return nr;
 		}
 		res->copied_count++;
-	}
+	} else {
+		for (int i = 0; i < NUM_FW_PAYLOADS; i++) {
+			char src[128], dst[128];
+			sce_paf_snprintf(src, sizeof(src), "app0:data/%s/%s", fw->data_subdir, s_fw_payload_files[i]);
+			sce_paf_snprintf(dst, sizeof(dst), "%s/%s", UR0_DIR, s_fw_payload_files[i]);
 
-	for (int i = 0; i < NUM_SHARED_PAYLOADS; i++) {
-		char src[128], dst[128];
-		sce_paf_snprintf(src, sizeof(src), "app0:data/%s", s_shared_payload_files[i]);
-		sce_paf_snprintf(dst, sizeof(dst), "%s/%s", UR0_DIR, s_shared_payload_files[i]);
-
-		int r = copy_file(src, dst, copy_buf, COPY_BUF_SZ);
-		if (r < 0) {
-			sce_paf_snprintf(
-				res->error_msg, sizeof(res->error_msg),
-				"Failed to install %s (0x%08X).", s_shared_payload_files[i], r);
-			return r;
+			int r = copy_file(src, dst, copy_buf, COPY_BUF_SZ);
+			if (r < 0) {
+				sce_paf_snprintf(
+					res->error_msg, sizeof(res->error_msg),
+					"Failed to install %s/%s (0x%08X).", fw->data_subdir, s_fw_payload_files[i], r);
+				return r;
+			}
+			res->copied_count++;
 		}
-		res->copied_count++;
+
+		for (int i = 0; i < NUM_SHARED_PAYLOADS; i++) {
+			char src[128], dst[128];
+			sce_paf_snprintf(src, sizeof(src), "app0:data/%s", s_shared_payload_files[i]);
+			sce_paf_snprintf(dst, sizeof(dst), "%s/%s", UR0_DIR, s_shared_payload_files[i]);
+
+			int r = copy_file(src, dst, copy_buf, COPY_BUF_SZ);
+			if (r < 0) {
+				sce_paf_snprintf(
+					res->error_msg, sizeof(res->error_msg),
+					"Failed to install %s (0x%08X).", s_shared_payload_files[i], r);
+				return r;
+			}
+			res->copied_count++;
+		}
 	}
 
 	int lr = copy_file(APP_LOADER_PATH, UR0_LOADER_PATH, copy_buf, COPY_BUF_SZ);
@@ -825,16 +950,19 @@ int gameos_install(GameosInstallResult *out)
 {
 	GameosInstallResult res;
 	sce_paf_memset(&res, 0, sizeof(res));
-	res.total_count = NUM_PAYLOADS;
 
 	GameosFwInfo fw;
 	gameos_detect_real_fw(&fw);
-	sce_paf_snprintf(res.fw_tag, sizeof(res.fw_tag), "%s", fw.fw_tag);
+	res.total_count = fw.is_tool ? (NUM_TOOL_FW_PAYLOADS + 1) : NUM_PAYLOADS;
+	if (fw.is_tool && fw.supported)
+		sce_paf_snprintf(res.fw_tag, sizeof(res.fw_tag), "%s-TOOL", fw.fw_tag);
+	else
+		sce_paf_snprintf(res.fw_tag, sizeof(res.fw_tag), "%s", fw.fw_tag);
 
 	if (!fw.supported) {
 		sce_paf_snprintf(
 			res.error_msg, sizeof(res.error_msg),
-			"Unsupported real firmware (%s).\n\nGameOS supports 3.60 and 3.65 CEX.",
+			"Unsupported real firmware (%s).\n\nGameOS supports 3.60 and 3.65 CEX/TOOL.",
 			fw.fw_tag);
 		if (out)
 			*out = res;
@@ -943,7 +1071,7 @@ int gameos_prepare_boot(const char *self_path, GameosProfile profile, char *err_
 	if (!fw.supported) {
 		sce_paf_snprintf(
 			err_buf, err_sz,
-			"Unsupported real firmware (%s).\n\nGameOS supports 3.60 and 3.65 CEX.",
+			"Unsupported real firmware (%s).\n\nGameOS supports 3.60 and 3.65 CEX/TOOL.",
 			fw.fw_tag);
 		return SYNC_ERR_UNSUPPORTED_FW;
 	}
@@ -973,10 +1101,29 @@ int gameos_prepare_boot(const char *self_path, GameosProfile profile, char *err_
 		return SYNC_ERR_LOADER_INACTIVE;
 	}
 
-	SceIoStat st;
-	if (sceIoGetstat(self_path, &st) < 0) {
-		sce_paf_snprintf(err_buf, err_sz, "The selected application could not be found.");
-		return SYNC_ERR_TARGET_MISSING;
+	if (fw.is_tool) {
+		uint32_t loader_ver = 0;
+		if (gameosLoaderGetStatus(&loader_ver) != GAMEOS_OK || loader_ver < 0x00010500u) {
+			sce_paf_snprintf(
+				err_buf, err_sz,
+				"The active gameos_loader.skprx must be updated for Development Kit support.\n\n"
+				"Reinstall GameOS from [Manage GameOS] and restart your system.");
+			return SYNC_ERR_LOADER_INACTIVE;
+		}
+	}
+
+	int is_host0_wait = (sce_paf_strcmp(self_path, GAMEOS_BOOT_CFG_HOST0_WAIT) == 0);
+	if (is_host0_wait) {
+		if (!fw.is_tool) {
+			sce_paf_snprintf(err_buf, err_sz, "host0: launch is only available on Development Kit units.");
+			return SYNC_ERR_UNSUPPORTED_FW;
+		}
+	} else {
+		SceIoStat st;
+		if (sceIoGetstat(self_path, &st) < 0) {
+			sce_paf_snprintf(err_buf, err_sz, "The selected application could not be found.");
+			return SYNC_ERR_TARGET_MISSING;
+		}
 	}
 
 	char cfg_line[256];
@@ -1003,8 +1150,13 @@ int gameos_execute_boot(GameosProfile profile)
 	req.size = sizeof(req);
 	req.mode = GAMEOS_BOOT_MODE_DEFAULT;
 
-	sce_paf_snprintf(req.nsbl_path,   sizeof(req.nsbl_path),   "%s", spec.nsbl_path);
-	sce_paf_snprintf(req.bundle_path, sizeof(req.bundle_path), "%s", spec.bundle_path);
+	if (gameos_is_tool()) {
+		sce_paf_snprintf(req.nsbl_path,   sizeof(req.nsbl_path),   "%s", GAMEOS_NSBL_TOOL_PATH);
+		sce_paf_snprintf(req.bundle_path, sizeof(req.bundle_path), "%s", s_tool_bundle_paths[profile]);
+	} else {
+		sce_paf_snprintf(req.nsbl_path,   sizeof(req.nsbl_path),   "%s", spec.nsbl_path);
+		sce_paf_snprintf(req.bundle_path, sizeof(req.bundle_path), "%s", spec.bundle_path);
+	}
 
 	return gameosLoaderBoot(&req);
 }

@@ -166,6 +166,7 @@ enum PendingAction {
 	ACT_OPEN_SELECT_APP,
 	ACT_LAUNCH_SELECTED_APP,
 	ACT_LOAD_SELECTED_STATE,
+	ACT_LAUNCH_HOST0,
 };
 
 enum WorkerKind {
@@ -868,6 +869,43 @@ static void on_savestate_item_clicked(int32_t type, Handler *self, Event *e, voi
 	show_yesno_dialog(utf8_to_ws(info), ACT_LOAD_SELECTED_STATE);
 }
 
+static void on_start_host0_clicked(int32_t type, Handler *self, Event *e, void *userdata)
+{
+	(void)type; (void)e; (void)userdata;
+	if (input_is_locked())
+		return;
+
+	record_top_focus(self);
+
+	if (!gameos_is_profile_installed(g_selected_profile)) {
+		show_ok_dialog(
+			L"GameOS is not installed for this profile.\n\n"
+			L"Install GameOS from [Manage GameOS] first.");
+		return;
+	}
+
+	GameosLoaderStatus lst;
+	gameos_query_loader_status(&lst);
+	if (!lst.stub_linked) {
+		show_ok_dialog(
+			L"The GameOS kernel plugin is not active.\n\n"
+			L"Add ur0:tai/gameos_loader.skprx under *KERNEL in ur0:tai/config.txt and restart your system.");
+		return;
+	}
+	if (lst.loader_version < 0x00010500u) {
+		show_ok_dialog(
+			L"The active gameos_loader.skprx must be updated for Development Kit support.\n\n"
+			L"Reinstall GameOS from [Manage GameOS] and restart your system.");
+		return;
+	}
+
+	paf::wstring prompt = L"Start GameOS in DevKit host0: mode?\n\nProfile: ";
+	prompt += gameos_profile_full_label(g_selected_profile);
+	prompt += L"\n\nDECI4P, host0:, Razor, and coredump remain active. "
+	          L"Launch apps from Target Manager, Visual Studio, or psp2run.";
+	show_yesno_dialog(prompt, ACT_LAUNCH_HOST0);
+}
+
 static void on_start_memtest_clicked(int32_t type, Handler *self, Event *e, void *userdata)
 {
 	(void)type; (void)e; (void)userdata;
@@ -1253,6 +1291,14 @@ static const StaticMenuItem kStartItems[] = {
 	{ L"Select App...",   NULL, 1, ROW_VAL_NONE,       on_start_select_app_clicked },
 };
 
+/* Development Kit (TOOL) menu: gates host0: Target Manager launch and hides Save States */
+static const StaticMenuItem kStartItemsTool[] = {
+	{ L"Profile",                  NULL, 1, ROW_VAL_PROFILE, on_start_profile_clicked    },
+	{ L"\u2605 Launch from host0:", NULL, 0, ROW_VAL_NONE,    on_start_host0_clicked      },
+	{ L"Memory Test",              NULL, 0, ROW_VAL_NONE,    on_start_memtest_clicked    },
+	{ L"Select App...",            NULL, 1, ROW_VAL_NONE,    on_start_select_app_clicked },
+};
+
 /* native PAF PopupListView STYLE1 (Settings right-side selection sheet) */
 
 static void on_popup_profile_chosen(int32_t type, Handler *self, Event *e, void *userdata)
@@ -1544,7 +1590,7 @@ static void setup_page_list(PageSlot &slot)
 		return;
 	}
 
-	if (slot.kind == PAGE_START)
+	if (slot.kind == PAGE_START && !gameos_is_tool())
 		g_savestate_count = gameos_scan_savestates(g_savestates, GAMEOS_MAX_SAVESTATES);
 
 	const StaticMenuItem *items = kRootItems;
@@ -1554,8 +1600,13 @@ static void setup_page_list(PageSlot &slot)
 		items = kManageItems;
 		count = (int)(sizeof(kManageItems) / sizeof(kManageItems[0]));
 	} else if (slot.kind == PAGE_START) {
-		items = kStartItems;
-		count = (int)(sizeof(kStartItems) / sizeof(kStartItems[0]));
+		if (gameos_is_tool()) {
+			items = kStartItemsTool;
+			count = (int)(sizeof(kStartItemsTool) / sizeof(kStartItemsTool[0]));
+		} else {
+			items = kStartItems;
+			count = (int)(sizeof(kStartItems) / sizeof(kStartItems[0]));
+		}
 	}
 
 	lv->SetItemFactory(new StaticMenuFactory(items, count, &slot));
@@ -1658,8 +1709,10 @@ static void pop_page(void)
 		refresh_root_status();
 	} else if (parent.kind == PAGE_START) {
 		refresh_profile_value();
-		g_savestate_count = gameos_scan_savestates(g_savestates, GAMEOS_MAX_SAVESTATES);
-		refresh_savestate_value();
+		if (!gameos_is_tool()) {
+			g_savestate_count = gameos_scan_savestates(g_savestates, GAMEOS_MAX_SAVESTATES);
+			refresh_savestate_value();
+		}
 	}
 
 	Widget *focus_w = parent.last_focused_btn ? parent.last_focused_btn : parent.first_btn;
@@ -1691,6 +1744,9 @@ static void handle_deferred_action(void)
 	case ACT_LOAD_SELECTED_STATE:
 		if (g_selected_ss_idx >= 0 && g_selected_ss_idx < g_savestate_count)
 			start_manage_worker(WORK_LOAD_STATE);
+		break;
+	case ACT_LAUNCH_HOST0:
+		request_boot_self(GAMEOS_BOOT_CFG_HOST0_WAIT);
 		break;
 	default:
 		break;
